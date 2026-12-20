@@ -25,7 +25,12 @@ impl P {
 #[serde(tag = "type")]
 pub enum Geom {
     Line { a: P, b: P },
-    Rect { a: P, b: P }, // 対角の2点
+    Rect { a: P, b: P }, // 対角の2点（回っていない四角形）
+    /// 点を結んだ形。回転した四角形もこれになる
+    Poly { pts: Vec<P>, closed: bool },
+    Circle { c: P, r: f64 },
+    /// start から反時計回りに sweep（ラジアン）
+    Arc { c: P, r: f64, start: f64, sweep: f64 },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -41,62 +46,164 @@ pub struct Shape {
     pub class: u32,
 }
 
+pub fn rot(p: P, c: P, ang: f64) -> P {
+    let (s, co) = ang.sin_cos();
+    let (dx, dy) = (p.x - c.x, p.y - c.y);
+    P::new(c.x + dx * co - dy * s, c.y + dx * s + dy * co)
+}
+
+pub fn polar(c: P, r: f64, ang: f64) -> P {
+    P::new(c.x + r * ang.cos(), c.y + r * ang.sin())
+}
+
+/// 角度 a が start から反時計回り sweep の範囲に入っているか
+pub fn angle_in(a: f64, start: f64, sweep: f64) -> bool {
+    let t = std::f64::consts::TAU;
+    let d = (a - start).rem_euclid(t);
+    d <= sweep + 1e-12
+}
+
+const CIRCLE_SEGS: usize = 96;
+
 impl Shape {
     pub fn kind_name(&self) -> &'static str {
         match self.geom {
             Geom::Line { .. } => "直線",
             Geom::Rect { .. } => "四角形",
-        }
-    }
-
-    pub fn points_mut(&mut self) -> [&mut P; 2] {
-        match &mut self.geom {
-            Geom::Line { a, b } | Geom::Rect { a, b } => [a, b],
+            Geom::Poly { closed: true, .. } => "多角形",
+            Geom::Poly { closed: false, .. } => "折れ線",
+            Geom::Circle { .. } => "円",
+            Geom::Arc { .. } => "円弧",
         }
     }
 
     pub fn bbox(&self) -> BBox {
-        let (a, b) = match self.geom {
-            Geom::Line { a, b } | Geom::Rect { a, b } => (a, b),
-        };
-        BBox::from_points(a, b)
-    }
-
-    /// 描くための線分の一覧
-    pub fn segments(&self) -> Vec<(P, P)> {
-        match self.geom {
-            Geom::Line { a, b } => vec![(a, b)],
-            Geom::Rect { a, b } => {
-                let c = rect_corners(a, b);
-                vec![(c[0], c[1]), (c[1], c[2]), (c[2], c[3]), (c[3], c[0])]
+        match &self.geom {
+            Geom::Line { a, b } | Geom::Rect { a, b } => BBox::from_points(*a, *b),
+            Geom::Poly { pts, .. } => pts.iter().skip(1).fold(BBox::from_points(pts[0], pts[0]), |bb, &p| bb.union(BBox::from_points(p, p))),
+            Geom::Circle { c, r } => BBox::from_points(P::new(c.x - r, c.y - r), P::new(c.x + r, c.y + r)),
+            Geom::Arc { c, r, start, sweep } => {
+                let a = polar(*c, *r, *start);
+                let b = polar(*c, *r, start + sweep);
+                let mut bb = BBox::from_points(a, b);
+                for k in 0..4 {
+                    let q = k as f64 * std::f64::consts::FRAC_PI_2;
+                    if angle_in(q, *start, *sweep) {
+                        let p = polar(*c, *r, q);
+                        bb = bb.union(BBox::from_points(p, p));
+                    }
+                }
+                bb
             }
         }
     }
 
-    /// 吸い付く点（端点、中点）
+    /// 線分に分けた形（当たり判定、範囲選択、描画に使う）
+    pub fn segments(&self) -> Vec<(P, P)> {
+        match &self.geom {
+            Geom::Line { a, b } => vec![(*a, *b)],
+            Geom::Rect { a, b } => {
+                let c = rect_corners(*a, *b);
+                vec![(c[0], c[1]), (c[1], c[2]), (c[2], c[3]), (c[3], c[0])]
+            }
+            Geom::Poly { pts, closed } => {
+                let mut v: Vec<(P, P)> = pts.windows(2).map(|w| (w[0], w[1])).collect();
+                if *closed && pts.len() > 2 {
+                    v.push((*pts.last().unwrap(), pts[0]));
+                }
+                v
+            }
+            Geom::Circle { c, r } => arc_points(*c, *r, 0.0, std::f64::consts::TAU, CIRCLE_SEGS).windows(2).map(|w| (w[0], w[1])).collect(),
+            Geom::Arc { c, r, start, sweep } => {
+                let n = ((sweep / std::f64::consts::TAU) * CIRCLE_SEGS as f64).ceil().max(4.0) as usize;
+                arc_points(*c, *r, *start, *sweep, n).windows(2).map(|w| (w[0], w[1])).collect()
+            }
+        }
+    }
+
+    /// 図形までの距離（クリックで選ぶとき）
+    pub fn dist(&self, p: P) -> f64 {
+        match &self.geom {
+            Geom::Circle { c, r } => (p.dist(*c) - r).abs(),
+            Geom::Arc { c, r, start, sweep } => {
+                let ang = (p.y - c.y).atan2(p.x - c.x);
+                if angle_in(ang, *start, *sweep) {
+                    (p.dist(*c) - r).abs()
+                } else {
+                    p.dist(polar(*c, *r, *start)).min(p.dist(polar(*c, *r, start + sweep)))
+                }
+            }
+            _ => self.segments().iter().map(|&(a, b)| dist_to_segment(p, a, b)).fold(f64::INFINITY, f64::min),
+        }
+    }
+
+    /// 吸い付く点
     pub fn snap_points(&self) -> Vec<(P, SnapKind)> {
         let mut v = Vec::new();
-        match self.geom {
+        match &self.geom {
             Geom::Line { a, b } => {
-                v.push((a, SnapKind::End));
-                v.push((b, SnapKind::End));
-                v.push((a.mid(b), SnapKind::Mid));
+                v.push((*a, SnapKind::End));
+                v.push((*b, SnapKind::End));
+                v.push((a.mid(*b), SnapKind::Mid));
             }
-            Geom::Rect { a, b } => {
-                let c = rect_corners(a, b);
-                for i in 0..4 {
-                    v.push((c[i], SnapKind::End));
-                    v.push((c[i].mid(c[(i + 1) % 4]), SnapKind::Mid));
+            Geom::Rect { .. } | Geom::Poly { .. } => {
+                for (a, b) in self.segments() {
+                    v.push((a, SnapKind::End));
+                    v.push((a.mid(b), SnapKind::Mid));
                 }
+                if let Geom::Poly { pts, closed: false } = &self.geom {
+                    v.push((*pts.last().unwrap(), SnapKind::End));
+                }
+            }
+            Geom::Circle { c, r } => {
+                v.push((*c, SnapKind::Center));
+                for k in 0..4 {
+                    v.push((polar(*c, *r, k as f64 * std::f64::consts::FRAC_PI_2), SnapKind::Quad));
+                }
+            }
+            Geom::Arc { c, r, start, sweep } => {
+                v.push((*c, SnapKind::Center));
+                v.push((polar(*c, *r, *start), SnapKind::End));
+                v.push((polar(*c, *r, start + sweep), SnapKind::End));
+                v.push((polar(*c, *r, start + sweep / 2.0), SnapKind::Mid));
             }
         }
         v
     }
 
+    fn map_points(&mut self, f: impl Fn(P) -> P) {
+        match &mut self.geom {
+            Geom::Line { a, b } | Geom::Rect { a, b } => {
+                *a = f(*a);
+                *b = f(*b);
+            }
+            Geom::Poly { pts, .. } => pts.iter_mut().for_each(|p| *p = f(*p)),
+            Geom::Circle { c, .. } | Geom::Arc { c, .. } => *c = f(*c),
+        }
+    }
+
     pub fn translate(&mut self, dx: f64, dy: f64) {
-        for p in self.points_mut() {
-            p.x += dx;
-            p.y += dy;
+        self.map_points(|p| P::new(p.x + dx, p.y + dy));
+    }
+
+    /// anchor を固定して横 sx 倍、縦 sy 倍（マイナスで反転）
+    pub fn scale_about(&mut self, anchor: P, sx: f64, sy: f64) {
+        self.map_points(|p| P::new(anchor.x + (p.x - anchor.x) * sx, anchor.y + (p.y - anchor.y) * sy));
+        match &mut self.geom {
+            Geom::Circle { r, .. } => {
+                // 円は円のまま。大きく変わった方の倍率に合わせる
+                *r *= if (sx.abs() - 1.0).abs() >= (sy.abs() - 1.0).abs() { sx.abs() } else { sy.abs() };
+            }
+            Geom::Arc { r, start, sweep, .. } => {
+                *r *= if (sx.abs() - 1.0).abs() >= (sy.abs() - 1.0).abs() { sx.abs() } else { sy.abs() };
+                if sx < 0.0 {
+                    *start = std::f64::consts::PI - (*start + *sweep);
+                }
+                if sy < 0.0 {
+                    *start = -(*start + *sweep);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -106,11 +213,40 @@ impl Shape {
         let anchor = bb.ref_point(r);
         let sx = if bb.w() > 1e-9 { new_w / bb.w() } else { 1.0 };
         let sy = if bb.h() > 1e-9 { new_h / bb.h() } else { 1.0 };
-        for p in self.points_mut() {
-            p.x = anchor.x + (p.x - anchor.x) * sx;
-            p.y = anchor.y + (p.y - anchor.y) * sy;
+        self.scale_about(anchor, sx, sy);
+    }
+
+    /// c を中心に ang（ラジアン、反時計回り）回す
+    pub fn rotate_about(&mut self, c: P, ang: f64) {
+        if let Geom::Rect { a, b } = self.geom {
+            // 90度単位なら四角形のまま、そうでなければ多角形にする
+            let q = ang / std::f64::consts::FRAC_PI_2;
+            if (q - q.round()).abs() < 1e-9 {
+                let bb = BBox::from_points(rot(a, c, ang), rot(b, c, ang));
+                self.geom = Geom::Rect { a: bb.min, b: bb.max };
+                return;
+            }
+            self.geom = Geom::Poly { pts: rect_corners(a, b).to_vec(), closed: true };
+        }
+        self.map_points(|p| rot(p, c, ang));
+        if let Geom::Arc { start, .. } = &mut self.geom {
+            *start += ang;
         }
     }
+
+    /// 情報パレットに出す角度（度）。決まった向きがない図形は None
+    pub fn angle_deg(&self) -> Option<f64> {
+        match &self.geom {
+            Geom::Line { a, b } => Some((b.y - a.y).atan2(b.x - a.x).to_degrees()),
+            Geom::Poly { pts, closed: true } if pts.len() == 4 => Some((pts[1].y - pts[0].y).atan2(pts[1].x - pts[0].x).to_degrees()),
+            Geom::Rect { .. } => Some(0.0),
+            _ => None,
+        }
+    }
+}
+
+pub fn arc_points(c: P, r: f64, start: f64, sweep: f64, n: usize) -> Vec<P> {
+    (0..=n).map(|i| polar(c, r, start + sweep * i as f64 / n as f64)).collect()
 }
 
 pub fn rect_corners(a: P, b: P) -> [P; 4] {
@@ -179,6 +315,8 @@ impl Default for RefPoint {
 pub enum SnapKind {
     End,
     Mid,
+    Center,
+    Quad,
     Grid,
 }
 
@@ -187,6 +325,8 @@ impl SnapKind {
         match self {
             SnapKind::End => "端点",
             SnapKind::Mid => "中点",
+            SnapKind::Center => "中心",
+            SnapKind::Quad => "四分点",
             SnapKind::Grid => "グリッド",
         }
     }
@@ -449,11 +589,9 @@ impl Doc {
             if !self.editable(i) {
                 continue;
             }
-            for (a, b) in s.segments() {
-                let d = dist_to_segment(p, a, b);
-                if d <= tol && best.map_or(true, |(_, bd)| d < bd) {
-                    best = Some((i, d));
-                }
+            let d = s.dist(p);
+            if d <= tol && best.map_or(true, |(_, bd)| d < bd) {
+                best = Some((i, d));
             }
         }
         best.map(|(i, _)| i)
@@ -535,6 +673,35 @@ mod tests {
         d.active_layer = 1;
         assert_eq!(d.vis_of(&d.shapes[0]), Vis::Show);
         assert!(d.editable(0));
+    }
+
+    #[test]
+    fn circle_and_arc() {
+        use std::f64::consts::*;
+        let c = Shape { geom: Geom::Circle { c: P::new(0.0, 0.0), r: 10.0 }, weight: 0.25, layer: 0, class: 0 };
+        assert!((c.dist(P::new(12.0, 0.0)) - 2.0).abs() < 1e-9);
+        assert!((c.bbox().w() - 20.0).abs() < 1e-9);
+        // 0°から90°の円弧: 外枠は 0..10 x 0..10
+        let mut a = Shape { geom: Geom::Arc { c: P::new(0.0, 0.0), r: 10.0, start: 0.0, sweep: FRAC_PI_2 }, weight: 0.25, layer: 0, class: 0 };
+        let bb = a.bbox();
+        assert!(bb.min.x.abs() < 1e-9 && (bb.max.x - 10.0).abs() < 1e-9 && (bb.max.y - 10.0).abs() < 1e-9);
+        // 左右反転すると 90°から180°
+        a.scale_about(P::new(0.0, 0.0), -1.0, 1.0);
+        if let Geom::Arc { start, sweep, .. } = a.geom {
+            assert!((start - FRAC_PI_2).abs() < 1e-9 && (sweep - FRAC_PI_2).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn rotate_rect() {
+        let mut r = Shape { geom: Geom::Rect { a: P::new(0.0, 0.0), b: P::new(20.0, 10.0) }, weight: 0.25, layer: 0, class: 0 };
+        r.rotate_about(P::new(0.0, 0.0), std::f64::consts::FRAC_PI_2);
+        assert!(matches!(r.geom, Geom::Rect { .. }));
+        let bb = r.bbox();
+        assert!((bb.w() - 10.0).abs() < 1e-9 && (bb.h() - 20.0).abs() < 1e-9);
+        r.rotate_about(P::new(0.0, 0.0), 30f64.to_radians());
+        assert!(matches!(r.geom, Geom::Poly { closed: true, .. }));
+        assert!((r.angle_deg().unwrap() - 30.0).abs() < 1e-6);
     }
 
     #[test]

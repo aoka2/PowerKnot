@@ -65,6 +65,9 @@ enum Tool {
     Select,
     Line,
     Rect,
+    Circle,
+    Arc,
+    Rotate,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -96,6 +99,9 @@ struct App {
     press_screen: Option<Pos2>,
     press_started_shape: bool,
     marquee: Option<Pos2>, // 範囲選択の始点（画面座標）
+    second: Option<P>,     // 3回クリックする道具（円弧、回転）の2点目
+    snap_center: bool,
+    rotate_by: f64,
     marquee_mods: (bool, bool), // ドラッグ中に見えた Shift, Alt
     moving_from: Option<P>,
     // 情報パレット
@@ -164,6 +170,9 @@ impl App {
             press_screen: None,
             press_started_shape: false,
             marquee: None,
+            second: None,
+            snap_center: true,
+            rotate_by: 90.0,
             marquee_mods: (false, false),
             moving_from: None,
             ref_point: RefPoint::default(),
@@ -516,7 +525,7 @@ impl App {
             if d <= tol_mm {
                 // 同じくらいの距離なら 端点 > 中点 > グリッド を優先
                 let rank = match k {
-                    SnapKind::End => 0.0,
+                    SnapKind::End | SnapKind::Center | SnapKind::Quad => 0.0,
                     SnapKind::Mid => 0.3,
                     SnapKind::Grid => 0.6,
                 };
@@ -534,7 +543,13 @@ impl App {
                 continue; // 見えない図形には吸い付かない
             }
             for (p, k) in s.snap_points() {
-                if (k == SnapKind::End && self.snap_end) || (k == SnapKind::Mid && self.snap_mid) {
+                let on = match k {
+                    SnapKind::End | SnapKind::Quad => self.snap_end,
+                    SnapKind::Mid => self.snap_mid,
+                    SnapKind::Center => self.snap_center,
+                    SnapKind::Grid => false,
+                };
+                if on {
                     consider(p, k);
                 }
             }
@@ -549,19 +564,85 @@ impl App {
         }
     }
 
+    /// クリックした点から作る図形（確定前の仮表示にも使う）
+    fn make_geom(&self, a: P, second: Option<P>, b: P) -> Option<Geom> {
+        match self.tool {
+            Tool::Line => Some(Geom::Line { a, b }),
+            Tool::Rect => Some(Geom::Rect { a, b }),
+            Tool::Circle => Some(Geom::Circle { c: a, r: a.dist(b) }),
+            Tool::Arc => {
+                let s2 = second?;
+                let r = a.dist(s2);
+                let start = (s2.y - a.y).atan2(s2.x - a.x);
+                let end = (b.y - a.y).atan2(b.x - a.x);
+                let mut sweep = (end - start).rem_euclid(std::f64::consts::TAU);
+                if sweep < 1e-9 {
+                    sweep = std::f64::consts::TAU;
+                }
+                Some(Geom::Arc { c: a, r, start, sweep })
+            }
+            Tool::Select | Tool::Rotate => None,
+        }
+    }
+
+    /// 道具ごとに必要なクリックの数
+    fn clicks_needed(&self) -> usize {
+        match self.tool {
+            Tool::Arc | Tool::Rotate => 3,
+            _ => 2,
+        }
+    }
+
     fn finish_shape(&mut self, a: P, b: P) {
+        let second = self.second;
+        self.start = None;
+        self.second = None;
+        if self.tool == Tool::Rotate {
+            if let Some(r) = second {
+                let ang = (b.y - a.y).atan2(b.x - a.x) - (r.y - a.y).atan2(r.x - a.x);
+                self.rotate_selected(a, ang);
+            }
+            return;
+        }
         if a.dist(b) < 1e-6 {
             return;
         }
-        let geom = match self.tool {
-            Tool::Line => Geom::Line { a, b },
-            Tool::Rect => Geom::Rect { a, b },
-            Tool::Select => return,
-        };
+        let Some(geom) = self.make_geom(a, second, b) else { return };
         self.checkpoint();
         self.doc.shapes.push(Shape { geom, weight: self.new_weight, layer: self.doc.active_layer, class: self.doc.active_class });
         self.selected = vec![self.doc.shapes.len() - 1];
-        self.start = None;
+    }
+
+    fn selection_bbox(&self) -> Option<BBox> {
+        self.selected.iter().map(|&i| self.doc.shapes[i].bbox()).reduce(|a, b| a.union(b))
+    }
+
+    fn rotate_selected(&mut self, c: P, ang: f64) {
+        if self.selected.is_empty() || ang.abs() < 1e-12 {
+            return;
+        }
+        self.checkpoint();
+        for &i in &self.selected.clone() {
+            self.doc.shapes[i].rotate_about(c, ang);
+        }
+    }
+
+    /// 選んだ図形の外枠の中心で回す・反転する（加工メニュー）
+    fn rotate_selected_center(&mut self, deg: f64) {
+        if let Some(bb) = self.selection_bbox() {
+            self.rotate_selected(bb.min.mid(bb.max), deg.to_radians());
+        }
+    }
+
+    fn flip_selected(&mut self, horizontal: bool) {
+        if let Some(bb) = self.selection_bbox() {
+            self.checkpoint();
+            let c = bb.min.mid(bb.max);
+            for &i in &self.selected.clone() {
+                let (sx, sy) = if horizontal { (-1.0, 1.0) } else { (1.0, -1.0) };
+                self.doc.shapes[i].scale_about(c, sx, sy);
+            }
+        }
     }
 
     fn delete_selected(&mut self) {
@@ -675,6 +756,12 @@ impl App {
             if i.key_pressed(egui::Key::Num4) {
                 self.tool = Tool::Rect;
             }
+            if i.key_pressed(egui::Key::Num6) {
+                self.tool = Tool::Circle;
+            }
+            if i.key_pressed(egui::Key::Num3) {
+                self.tool = Tool::Arc;
+            }
         });
         let (esc, del, all) = ctx.input(|i| {
             (
@@ -735,6 +822,13 @@ impl App {
         if prev && n > 1 {
             self.switch_to((self.active + n - 1) % n);
         }
+        let (rl, rr) = ctx.input(|i| (cmd_key(i, egui::Key::L, false), cmd_key(i, egui::Key::L, true)));
+        if rl {
+            self.rotate_selected_center(90.0);
+        }
+        if rr {
+            self.rotate_selected_center(-90.0);
+        }
         if undo {
             self.do_undo();
         }
@@ -756,6 +850,7 @@ impl App {
         if esc {
             if self.start.is_some() {
                 self.start = None;
+                self.second = None;
             } else {
                 self.selected.clear();
             }
@@ -829,7 +924,23 @@ impl App {
                     self.fit_all = true;
                 }
             });
-            for name in ["加工", "建築", "文字", "ツール", "ウインドウ", "ヘルプ"] {
+            ui.menu_button("加工", |ui| {
+                let some = !self.selected.is_empty();
+                if ui.add_enabled(some, egui::Button::new("左へ90°回転").shortcut_text("Ctrl+L")).clicked() {
+                    self.rotate_selected_center(90.0);
+                }
+                if ui.add_enabled(some, egui::Button::new("右へ90°回転").shortcut_text("Ctrl+Shift+L")).clicked() {
+                    self.rotate_selected_center(-90.0);
+                }
+                ui.separator();
+                if ui.add_enabled(some, egui::Button::new("左右反転")).clicked() {
+                    self.flip_selected(true);
+                }
+                if ui.add_enabled(some, egui::Button::new("上下反転")).clicked() {
+                    self.flip_selected(false);
+                }
+            });
+            for name in ["建築", "文字", "ツール", "ウインドウ", "ヘルプ"] {
                 ui.add_enabled(false, egui::Button::new(name));
             }
         });
@@ -856,11 +967,18 @@ impl App {
         ui.selectable_value(&mut self.tool, Tool::Select, "選択          X");
         ui.selectable_value(&mut self.tool, Tool::Line, "直線          2");
         ui.selectable_value(&mut self.tool, Tool::Rect, "四角形        4");
+        ui.selectable_value(&mut self.tool, Tool::Circle, "円            6");
+        ui.selectable_value(&mut self.tool, Tool::Arc, "円弧          3");
+        ui.add_space(8.0);
+        ui.strong("加工");
+        ui.add_space(4.0);
+        ui.selectable_value(&mut self.tool, Tool::Rotate, "回転");
         if before != self.tool {
             self.start = None;
+            self.second = None;
         }
         ui.add_space(12.0);
-        ui.weak("円・円弧・寸法は\n次の段階で追加");
+        ui.weak("寸法・文字は\n次の段階で追加");
     }
 
     fn info_palette(&mut self, ui: &mut egui::Ui) {
@@ -943,8 +1061,27 @@ impl App {
                 ui.end_row();
             });
         });
-        ui.add_enabled(false, egui::Label::new("回転  0°（次の段階）"));
+        // 回転: 向きのある図形1つなら今の角度を直接変える。それ以外は「回す角度」を入れて回す
+        let single_angle = if self.selected.len() == 1 { self.doc.shapes[self.selected[0]].angle_deg() } else { None };
+        let mut rot_delta: Option<f64> = None;
+        ui.horizontal(|ui| {
+            ui.label("回転");
+            if let Some(cur) = single_angle {
+                let mut v = cur;
+                if ui.add(egui::DragValue::new(&mut v).speed(1.0).suffix("°").max_decimals(2)).changed() {
+                    rot_delta = Some(v - cur);
+                }
+            } else {
+                ui.add(egui::DragValue::new(&mut self.rotate_by).speed(1.0).suffix("°"));
+                if ui.button("回す").on_hover_text("基準点を中心に、反時計回りに回します").clicked() {
+                    rot_delta = Some(self.rotate_by);
+                }
+            }
+        });
 
+        if let Some(d) = rot_delta {
+            self.rotate_selected(anchor, d.to_radians());
+        }
         if size_changed || pos_changed {
             self.checkpoint();
             let sel = self.selected.clone();
@@ -953,10 +1090,9 @@ impl App {
                 let sy = if bb.h() > 1e-9 { h / bb.h() } else { 1.0 };
                 let (dx, dy) = (x - anchor.x, y - anchor.y);
                 for i in sel {
-                    for p in self.doc.shapes[i].points_mut() {
-                        p.x = anchor.x + (p.x - anchor.x) * sx + dx;
-                        p.y = anchor.y + (p.y - anchor.y) * sy + dy;
-                    }
+                    let s = &mut self.doc.shapes[i];
+                    s.scale_about(anchor, sx, sy);
+                    s.translate(dx, dy);
                 }
             } else {
                 // 1つずつ: それぞれの図形の外枠に同じ値を当てる
@@ -1012,6 +1148,7 @@ impl App {
             ui.label("スナップ");
             ui.toggle_value(&mut self.snap_end, "端点");
             ui.toggle_value(&mut self.snap_mid, "中点");
+            ui.toggle_value(&mut self.snap_center, "中心");
             ui.toggle_value(&mut self.snap_grid, "グリッド");
             ui.add(egui::DragValue::new(&mut self.grid_mm).range(1.0..=100000.0).speed(5.0).prefix("間隔 ").suffix(" mm"));
             ui.separator();
@@ -1087,9 +1224,7 @@ impl App {
                 Color32::from_rgb(15, 23, 42)
             };
             let px = ((s.weight * 4.0) as f32).max(1.0);
-            for (a, b) in s.segments() {
-                painter.line_segment([self.to_screen(rect, a), self.to_screen(rect, b)], Stroke::new(px, color));
-            }
+            self.paint_shape(&painter, rect, s, Stroke::new(px, color));
             if sel {
                 let bb = s.bbox();
                 for p in [bb.min, bb.max, P::new(bb.min.x, bb.max.y), P::new(bb.max.x, bb.min.y)] {
@@ -1124,24 +1259,38 @@ impl App {
         if let (Some(h), Some(sn)) = (hover, snap.as_ref()) {
             if !pan_mode {
                 match self.tool {
-                    Tool::Line | Tool::Rect => {
+                    Tool::Line | Tool::Rect | Tool::Circle | Tool::Arc | Tool::Rotate => {
                         if pressed {
-                            match self.start {
-                                None => {
-                                    self.start = Some(sn.p);
-                                    self.press_screen = Some(h);
-                                    self.press_started_shape = true;
-                                }
-                                Some(a) => {
-                                    self.finish_shape(a, sn.p);
-                                    self.press_started_shape = false;
+                            if self.tool == Tool::Rotate && self.start.is_none() && self.selected.is_empty() {
+                                self.message = Some("先に回す図形を選んでください（選択ツール X）".into());
+                            } else {
+                                match (self.start, self.second) {
+                                    (None, _) => {
+                                        self.start = Some(sn.p);
+                                        self.press_screen = Some(h);
+                                        self.press_started_shape = true;
+                                    }
+                                    (Some(a), None) if self.clicks_needed() == 3 => {
+                                        if a.dist(sn.p) > 1e-6 {
+                                            self.second = Some(sn.p);
+                                        }
+                                        self.press_started_shape = false;
+                                    }
+                                    (Some(a), _) => {
+                                        self.finish_shape(a, sn.p);
+                                        self.press_started_shape = false;
+                                    }
                                 }
                             }
                         } else if released {
-                            // 押したままドラッグして離した場合も、そこで確定
+                            // 2点で決まる図形は、押したままドラッグして離した場合もそこで確定
                             if let (Some(a), Some(ps)) = (self.start, self.press_screen) {
                                 if self.press_started_shape && ps.distance(h) > 6.0 {
-                                    self.finish_shape(a, sn.p);
+                                    if self.clicks_needed() == 2 {
+                                        self.finish_shape(a, sn.p);
+                                    } else if self.second.is_none() {
+                                        self.second = Some(sn.p);
+                                    }
                                 }
                             }
                             self.press_started_shape = false;
@@ -1193,21 +1342,52 @@ impl App {
 
             // 作図中の仮の線と長さ
             if let Some(a) = self.start {
-                let stroke = Stroke::new(1.0, Color32::from_rgb(29, 78, 216));
-                let preview = Shape {
-                    geom: if self.tool == Tool::Rect { Geom::Rect { a, b: sn.p } } else { Geom::Line { a, b: sn.p } },
-                    weight: 0.25,
-                    layer: 0,
-                    class: 0,
-                };
-                for (p, q) in preview.segments() {
-                    painter.line_segment([self.to_screen(rect, p), self.to_screen(rect, q)], stroke);
-                }
-                let txt = if self.tool == Tool::Rect {
-                    format!("幅 {:.0}  高さ {:.0}", (sn.p.x - a.x).abs(), (sn.p.y - a.y).abs())
-                } else {
-                    let ang = (sn.p.y - a.y).atan2(sn.p.x - a.x).to_degrees();
-                    format!("長さ {:.0}  角度 {:.1}°", a.dist(sn.p), ang)
+                let blue = Color32::from_rgb(29, 78, 216);
+                let stroke = Stroke::new(1.0, blue);
+                let guide = Stroke::new(1.0, Color32::from_rgba_unmultiplied(29, 78, 216, 110));
+                let (sa, sp) = (self.to_screen(rect, a), self.to_screen(rect, sn.p));
+                let deg = |p: P| (p.y - a.y).atan2(p.x - a.x).to_degrees();
+                let txt = match (self.tool, self.second) {
+                    (Tool::Rotate, None) => {
+                        painter.line_segment([sa, sp], guide);
+                        "基準にする向きをクリック".to_owned()
+                    }
+                    (Tool::Rotate, Some(r)) => {
+                        painter.line_segment([sa, self.to_screen(rect, r)], guide);
+                        painter.line_segment([sa, sp], stroke);
+                        let ang = (sn.p.y - a.y).atan2(sn.p.x - a.x) - (r.y - a.y).atan2(r.x - a.x);
+                        for &i in &self.selected {
+                            let mut ghost = self.doc.shapes[i].clone();
+                            ghost.rotate_about(a, ang);
+                            self.paint_shape(&painter, rect, &ghost, guide);
+                        }
+                        let d = ang.to_degrees();
+                        let d = (d + 180.0).rem_euclid(360.0) - 180.0;
+                        format!("回転 {d:.1}°")
+                    }
+                    (Tool::Arc, None) => {
+                        painter.line_segment([sa, sp], guide);
+                        format!("半径 {:.0}  始まり {:.1}°", a.dist(sn.p), deg(sn.p))
+                    }
+                    _ => {
+                        if let Some(geom) = self.make_geom(a, self.second, sn.p) {
+                            let preview = Shape { geom, weight: 0.25, layer: 0, class: 0 };
+                            self.paint_shape(&painter, rect, &preview, stroke);
+                        }
+                        match self.tool {
+                            Tool::Rect => format!("幅 {:.0}  高さ {:.0}", (sn.p.x - a.x).abs(), (sn.p.y - a.y).abs()),
+                            Tool::Circle => {
+                                painter.line_segment([sa, sp], guide);
+                                format!("半径 {:.0}  直径 {:.0}", a.dist(sn.p), a.dist(sn.p) * 2.0)
+                            }
+                            Tool::Arc => {
+                                let s2 = self.second.unwrap();
+                                let sweep = (deg(sn.p) - deg(s2)).rem_euclid(360.0);
+                                format!("半径 {:.0}  開き {:.1}°", a.dist(s2), sweep)
+                            }
+                            _ => format!("長さ {:.0}  角度 {:.1}°", a.dist(sn.p), deg(sn.p)),
+                        }
+                    }
                 };
                 painter.text(h + Vec2::new(16.0, 16.0), Align2::LEFT_TOP, txt, FontId::proportional(13.0), Color32::from_rgb(194, 65, 12));
             }
@@ -1275,6 +1455,12 @@ impl App {
         }
 
         let hint = match (self.tool, self.start.is_some()) {
+            (Tool::Circle, false) => "クリックで中心。ドラッグかもう一度クリックで半径",
+            (Tool::Circle, true) => "クリックで半径を決める。Escで取り消し",
+            (Tool::Arc, false) => "クリックで中心 → 始まりの点 → 終わりの点（反時計回り）",
+            (Tool::Arc, true) => "始まりの点、終わりの点の順にクリック。Shiftで角度を固定。Escで取り消し",
+            (Tool::Rotate, false) => "選んだ図形を回します。クリックで回転の中心 → 基準の向き → 回したい向き",
+            (Tool::Rotate, true) => "基準の向き、回したい向きの順にクリック。Shiftで角度を固定。Escで取り消し",
             (Tool::Select, _) => "クリックで選択（Shiftで追加）、何もない所からドラッグで範囲選択。図形のドラッグで移動。Deleteで削除",
             (_, false) => "クリックで始点。ホイールで拡大縮小、中ボタンかスペース＋ドラッグで移動",
             (_, true) => "クリックで終点。Shiftで垂直・水平・斜め（四角形は正方形）。Escで取り消し",
@@ -1283,6 +1469,25 @@ impl App {
         if hover.is_some() {
             // OSのカーソルは隠し、上で描いた十字カーソルだけを見せる
             ui.ctx().set_cursor_icon(if pan_mode { egui::CursorIcon::Grab } else { egui::CursorIcon::None });
+        }
+    }
+
+    /// 図形を1つ描く。円と円弧は拡大しても角ばらないように画面の大きさに合わせて細かく描く
+    fn paint_shape(&self, painter: &egui::Painter, rect: Rect, s: &Shape, stroke: Stroke) {
+        match &s.geom {
+            Geom::Circle { c, r } => {
+                painter.circle_stroke(self.to_screen(rect, *c), (*r * self.zoom) as f32, stroke);
+            }
+            Geom::Arc { c, r, start, sweep } => {
+                let n = ((r * self.zoom * sweep / 4.0) as usize).clamp(8, 1440);
+                let pts: Vec<Pos2> = arc_points(*c, *r, *start, *sweep, n).into_iter().map(|p| self.to_screen(rect, p)).collect();
+                painter.add(egui::Shape::line(pts, stroke));
+            }
+            _ => {
+                for (a, b) in s.segments() {
+                    painter.line_segment([self.to_screen(rect, a), self.to_screen(rect, b)], stroke);
+                }
+            }
         }
     }
 
