@@ -136,6 +136,19 @@ impl BBox {
     pub fn h(&self) -> f64 {
         self.max.y - self.min.y
     }
+    pub fn contains(&self, p: P) -> bool {
+        p.x >= self.min.x && p.x <= self.max.x && p.y >= self.min.y && p.y <= self.max.y
+    }
+
+    /// 線分がこの四角に触れているか（中にある、または辺と交わる）
+    pub fn touches_segment(&self, a: P, b: P) -> bool {
+        if self.contains(a) || self.contains(b) {
+            return true;
+        }
+        let c = rect_corners(self.min, self.max);
+        (0..4).any(|i| segments_cross(a, b, c[i], c[(i + 1) % 4]))
+    }
+
     pub fn ref_point(&self, r: RefPoint) -> P {
         let fx = [0.0, 0.5, 1.0][r.col as usize];
         let fy = [1.0, 0.5, 0.0][r.row as usize]; // 上の段が row 0
@@ -195,6 +208,14 @@ pub fn constrain_square(a: P, p: P) -> P {
     P::new(a.x + m * dx.signum(), a.y + m * dy.signum())
 }
 
+/// 2本の線分が交わるか
+pub fn segments_cross(a: P, b: P, c: P, d: P) -> bool {
+    let cross = |o: P, p: P, q: P| (p.x - o.x) * (q.y - o.y) - (p.y - o.y) * (q.x - o.x);
+    let (d1, d2) = (cross(c, d, a), cross(c, d, b));
+    let (d3, d4) = (cross(a, b, c), cross(a, b, d));
+    (d1 * d2 <= 0.0) && (d3 * d4 <= 0.0) && !(d1 == 0.0 && d2 == 0.0 && d3 == 0.0 && d4 == 0.0)
+}
+
 /// 点と線分の距離
 pub fn dist_to_segment(p: P, a: P, b: P) -> f64 {
     let (dx, dy) = (b.x - a.x, b.y - a.y);
@@ -248,6 +269,23 @@ impl Doc {
                 s(Geom::Line { a: P::new(3640.0, 0.0), b: P::new(3640.0, 2730.0) }),
             ],
         }
+    }
+
+    /// 範囲選択。touching=false なら四角の中に全部入っている図形、true なら触れている図形も
+    pub fn in_box(&self, bb: BBox, touching: bool) -> Vec<usize> {
+        self.shapes
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| {
+                let segs = s.segments();
+                if touching {
+                    segs.iter().any(|&(a, b)| bb.touches_segment(a, b))
+                } else {
+                    segs.iter().all(|&(a, b)| bb.contains(a) && bb.contains(b))
+                }
+            })
+            .map(|(i, _)| i)
+            .collect()
     }
 
     /// 一番近い図形（距離 tol mm 以内）
@@ -305,6 +343,15 @@ mod tests {
         let back = Doc::from_file_str(&s).unwrap();
         assert_eq!(back.shapes.len(), d.shapes.len());
         assert!(Doc::from_file_str("{\"format\":\"x\",\"version\":1,\"shapes\":[]}").is_err());
+    }
+
+    #[test]
+    fn box_select() {
+        let line = |ax, ay, bx, by| Shape { geom: Geom::Line { a: P::new(ax, ay), b: P::new(bx, by) }, weight: 0.25 };
+        let d = Doc { shapes: vec![line(1.0, 1.0, 2.0, 2.0), line(1.0, 1.0, 20.0, 1.0), line(-5.0, 5.0, 15.0, 5.0), line(30.0, 30.0, 40.0, 40.0)] };
+        let bb = BBox::from_points(P::new(0.0, 0.0), P::new(10.0, 10.0));
+        assert_eq!(d.in_box(bb, false), vec![0]);
+        assert_eq!(d.in_box(bb, true), vec![0, 1, 2]);
     }
 
     #[test]

@@ -93,6 +93,8 @@ struct App {
     start: Option<P>,
     press_screen: Option<Pos2>,
     press_started_shape: bool,
+    marquee: Option<Pos2>, // 範囲選択の始点（画面座標）
+    marquee_mods: (bool, bool), // ドラッグ中に見えた Shift, Alt
     moving_from: Option<P>,
     // 情報パレット
     ref_point: RefPoint,
@@ -155,6 +157,8 @@ impl App {
             start: None,
             press_screen: None,
             press_started_shape: false,
+            marquee: None,
+            marquee_mods: (false, false),
             moving_from: None,
             ref_point: RefPoint::default(),
             edit_mode: EditMode::Together,
@@ -213,6 +217,7 @@ impl App {
         self.start = None;
         self.moving_from = None;
         self.move_origin = None;
+        self.marquee = None;
         self.in_edit = false;
     }
 
@@ -1139,6 +1144,7 @@ impl App {
                                     if !shift {
                                         self.selected.clear();
                                     }
+                                    self.marquee = Some(h); // 何もない所からのドラッグは範囲選択
                                 }
                             }
                         }
@@ -1206,8 +1212,42 @@ impl App {
             self.move_origin = None;
         }
 
+        // 範囲選択: 囲んだ図形を選ぶ。Shiftで追加、Altで触れた図形も
+        if let Some(m) = self.marquee {
+            let (cur, down, shift_now, alt_now) = ui.input(|i| (i.pointer.latest_pos().unwrap_or(m), i.pointer.primary_down(), i.modifiers.shift, i.modifiers.alt));
+            // 離した瞬間にキーも離れていることがあるので、ドラッグ中の状態を覚えておく
+            if down {
+                self.marquee_mods = (shift_now, alt_now);
+            }
+            let (shift, alt) = (self.marquee_mods.0 || shift_now, self.marquee_mods.1 || alt_now);
+            let sr = Rect::from_two_pos(m, cur);
+            if sr.width() > 3.0 || sr.height() > 3.0 {
+                let blue = Color32::from_rgb(29, 78, 216);
+                painter.rect_filled(sr, 0.0, Color32::from_rgba_unmultiplied(29, 78, 216, 24));
+                painter.rect_stroke(sr, 0.0, Stroke::new(1.0, blue), egui::StrokeKind::Middle);
+                let tip = if alt { "触れた図形も選択" } else { "囲んだ図形を選択（Altで触れた図形も）" };
+                painter.text(sr.left_top() + Vec2::new(0.0, -4.0), Align2::LEFT_BOTTOM, tip, FontId::proportional(12.0), blue);
+            }
+            if released || !down {
+                if sr.width() > 3.0 || sr.height() > 3.0 {
+                    let bb = BBox::from_points(self.to_world(rect, m), self.to_world(rect, cur));
+                    let hits = self.doc.in_box(bb, alt);
+                    if !shift {
+                        self.selected.clear();
+                    }
+                    for i in hits {
+                        if !self.selected.contains(&i) {
+                            self.selected.push(i);
+                        }
+                    }
+                }
+                self.marquee = None;
+                self.marquee_mods = (false, false);
+            }
+        }
+
         let hint = match (self.tool, self.start.is_some()) {
-            (Tool::Select, _) => "クリックで選択（Shiftで追加）、ドラッグで移動（Shiftで縦横に固定）。Deleteで削除",
+            (Tool::Select, _) => "クリックで選択（Shiftで追加）、何もない所からドラッグで範囲選択。図形のドラッグで移動。Deleteで削除",
             (_, false) => "クリックで始点。ホイールで拡大縮小、中ボタンかスペース＋ドラッグで移動",
             (_, true) => "クリックで終点。Shiftで垂直・水平・斜め（四角形は正方形）。Escで取り消し",
         };
