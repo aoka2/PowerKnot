@@ -31,6 +31,115 @@ pub enum Geom {
     Circle { c: P, r: f64 },
     /// start から反時計回りに sweep（ラジアン）
     Arc { c: P, r: f64, start: f64, sweep: f64 },
+    /// 文字。p は左上、h は1行の高さ（図面上の mm）、angle は反時計回り（ラジアン）
+    Text { p: P, text: String, h: f64, angle: f64 },
+    /// 寸法。a, b を dir の向き（ラジアン）で測り、寸法線は p を通る。h は数字の高さ（図面上の mm）
+    Dim { a: P, b: P, p: P, dir: f64, h: f64 },
+    /// 引出線。a が矢印の先、b が折れ点。文字は b の横に付く
+    Leader { a: P, b: P, text: String, h: f64 },
+}
+
+/// 文字の外形（左上、右上、右下、左下）
+pub fn text_corners(p: P, text: &str, h: f64, angle: f64) -> [P; 4] {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let w = lines.iter().map(|l| text_width(l, h)).fold(0.0, f64::max).max(h * 0.5);
+    let hh = text_height(text, h);
+    let c = [P::new(0.0, 0.0), P::new(w, 0.0), P::new(w, -hh), P::new(0.0, -hh)];
+    c.map(|q| rot(P::new(p.x + q.x, p.y + q.y), p, angle))
+}
+
+pub fn text_height(text: &str, h: f64) -> f64 {
+    h * (1.0 + LINE_GAP * (text.split('\n').count() as f64 - 1.0))
+}
+
+/// 引出線の肩（折れ点から横に出る短い線）の終わりと、文字の左上
+pub fn leader_parts(a: P, b: P, text: &str, h: f64) -> (P, P) {
+    let side = if b.x >= a.x { 1.0 } else { -1.0 };
+    let e = P::new(b.x + side * h, b.y);
+    let w = text_corners(P::new(0.0, 0.0), text, h, 0.0)[1].x;
+    let x = if side > 0.0 { e.x + h * 0.3 } else { e.x - h * 0.3 - w };
+    (e, P::new(x, b.y + text_height(text, h) / 2.0))
+}
+
+/// 文字の幅の目安（全角は高さと同じ、半角はその0.6倍）
+pub fn text_width(t: &str, h: f64) -> f64 {
+    t.chars().map(|c| if c.is_ascii() { 0.6 } else { 1.0 }).sum::<f64>() * h
+}
+
+pub const LINE_GAP: f64 = 1.25;
+
+/// 寸法の数字（3桁ごとにカンマ）
+pub fn dim_label(v: f64) -> String {
+    let n = v.round() as i64;
+    let s = n.abs().to_string();
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    if n < 0 {
+        out.insert(0, '-');
+    }
+    out
+}
+
+/// 寸法を描くための形
+pub struct DimParts {
+    pub d1: P,
+    pub d2: P,
+    pub value: f64,
+    /// 数字の中央下の点と、文字の向き（読める向きにそろえた角度）
+    pub text_at: P,
+    pub text_angle: f64,
+    /// 補助線（測る点 → 寸法線の少し先）
+    pub ext: [(P, P); 2],
+}
+
+pub fn dim_parts(a: P, b: P, p: P, dir: f64, h: f64) -> DimParts {
+    let u = P::new(dir.cos(), dir.sin());
+    let dot = |v: P, w: P| v.x * w.x + v.y * w.y;
+    let proj = |q: P| {
+        let t = dot(P::new(q.x - p.x, q.y - p.y), u);
+        P::new(p.x + u.x * t, p.y + u.y * t)
+    };
+    let (d1, d2) = (proj(a), proj(b));
+    let value = dot(P::new(b.x - a.x, b.y - a.y), u).abs();
+    let ext_of = |from: P, to: P| {
+        let l = from.dist(to);
+        if l < 1e-9 {
+            return (from, to);
+        }
+        let k = (l + h * 0.6) / l;
+        let s = h * 0.4 / l;
+        (P::new(from.x + (to.x - from.x) * s.min(1.0), from.y + (to.y - from.y) * s.min(1.0)), P::new(from.x + (to.x - from.x) * k, from.y + (to.y - from.y) * k))
+    };
+    let mut ta = dir.rem_euclid(std::f64::consts::TAU);
+    if ta > std::f64::consts::FRAC_PI_2 + 1e-9 && ta <= 3.0 * std::f64::consts::FRAC_PI_2 + 1e-9 {
+        ta -= std::f64::consts::PI;
+    }
+    let m = d1.mid(d2);
+    let up = P::new(-ta.sin(), ta.cos());
+    let text_at = P::new(m.x + up.x * h * 0.3, m.y + up.y * h * 0.3);
+    DimParts { d1, d2, value, text_at, text_angle: ta, ext: [ext_of(a, d1), ext_of(b, d2)] }
+}
+
+impl Shape {
+    /// 文字の外形（左上、右上、右下、左下）
+    pub fn text_box(&self) -> Option<[P; 4]> {
+        match &self.geom {
+            Geom::Text { p, text, h, angle } => Some(text_corners(*p, text, *h, *angle)),
+            Geom::Leader { a, b, text, h } => Some(text_corners(leader_parts(*a, *b, text, *h).1, text, *h, 0.0)),
+            Geom::Dim { a, b, p, dir, h } => {
+                let d = dim_parts(*a, *b, *p, *dir, *h);
+                let w = text_width(&dim_label(d.value), *h);
+                let c = [P::new(-w / 2.0, *h), P::new(w / 2.0, *h), P::new(w / 2.0, 0.0), P::new(-w / 2.0, 0.0)];
+                Some(c.map(|q| rot(P::new(d.text_at.x + q.x, d.text_at.y + q.y), d.text_at, d.text_angle)))
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -74,6 +183,9 @@ impl Shape {
             Geom::Poly { closed: false, .. } => "折れ線",
             Geom::Circle { .. } => "円",
             Geom::Arc { .. } => "円弧",
+            Geom::Text { .. } => "文字",
+            Geom::Dim { .. } => "寸法",
+            Geom::Leader { .. } => "引出線",
         }
     }
 
@@ -94,6 +206,10 @@ impl Shape {
                     }
                 }
                 bb
+            }
+            Geom::Text { .. } | Geom::Dim { .. } | Geom::Leader { .. } => {
+                let pts: Vec<P> = self.segments().into_iter().flat_map(|(a, b)| [a, b]).collect();
+                pts.iter().fold(BBox::from_points(pts[0], pts[0]), |bb, &p| bb.union(BBox::from_points(p, p)))
             }
         }
     }
@@ -118,6 +234,20 @@ impl Shape {
                 let n = ((sweep / std::f64::consts::TAU) * CIRCLE_SEGS as f64).ceil().max(4.0) as usize;
                 arc_points(*c, *r, *start, *sweep, n).windows(2).map(|w| (w[0], w[1])).collect()
             }
+            Geom::Text { .. } => {
+                let c = self.text_box().unwrap();
+                vec![(c[0], c[1]), (c[1], c[2]), (c[2], c[3]), (c[3], c[0])]
+            }
+            Geom::Dim { a, b, p, dir, h } => {
+                let d = dim_parts(*a, *b, *p, *dir, *h);
+                let c = self.text_box().unwrap();
+                vec![(d.d1, d.d2), d.ext[0], d.ext[1], (c[0], c[1]), (c[1], c[2]), (c[2], c[3]), (c[3], c[0])]
+            }
+            Geom::Leader { a, b, text, h } => {
+                let (e, _) = leader_parts(*a, *b, text, *h);
+                let c = self.text_box().unwrap();
+                vec![(*a, *b), (*b, e), (c[0], c[1]), (c[1], c[2]), (c[2], c[3]), (c[3], c[0])]
+            }
         }
     }
 
@@ -131,6 +261,19 @@ impl Shape {
                     (p.dist(*c) - r).abs()
                 } else {
                     p.dist(polar(*c, *r, *start)).min(p.dist(polar(*c, *r, start + sweep)))
+                }
+            }
+            Geom::Text { .. } | Geom::Dim { .. } | Geom::Leader { .. } => {
+                // 文字の枠の中なら当たり
+                let c = self.text_box().unwrap();
+                let inside = (0..4).all(|k| {
+                    let (a, b) = (c[k], c[(k + 1) % 4]);
+                    (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x) <= 1e-9
+                });
+                if inside {
+                    0.0
+                } else {
+                    self.segments().iter().map(|&(a, b)| dist_to_segment(p, a, b)).fold(f64::INFINITY, f64::min)
                 }
             }
             _ => self.segments().iter().map(|&(a, b)| dist_to_segment(p, a, b)).fold(f64::INFINITY, f64::min),
@@ -167,6 +310,17 @@ impl Shape {
                 v.push((polar(*c, *r, start + sweep), SnapKind::End));
                 v.push((polar(*c, *r, start + sweep / 2.0), SnapKind::Mid));
             }
+            Geom::Text { p, .. } => v.push((*p, SnapKind::End)),
+            Geom::Leader { a, b, .. } => {
+                v.push((*a, SnapKind::End));
+                v.push((*b, SnapKind::End));
+            }
+            Geom::Dim { a, b, p, dir, h } => {
+                let d = dim_parts(*a, *b, *p, *dir, *h);
+                v.push((d.d1, SnapKind::End));
+                v.push((d.d2, SnapKind::End));
+                v.push((d.d1.mid(d.d2), SnapKind::Mid));
+            }
         }
         v
     }
@@ -179,6 +333,16 @@ impl Shape {
             }
             Geom::Poly { pts, .. } => pts.iter_mut().for_each(|p| *p = f(*p)),
             Geom::Circle { c, .. } | Geom::Arc { c, .. } => *c = f(*c),
+            Geom::Text { p, .. } => *p = f(*p),
+            Geom::Leader { a, b, .. } => {
+                *a = f(*a);
+                *b = f(*b);
+            }
+            Geom::Dim { a, b, p, .. } => {
+                *a = f(*a);
+                *b = f(*b);
+                *p = f(*p);
+            }
         }
     }
 
@@ -201,6 +365,20 @@ impl Shape {
                 }
                 if sy < 0.0 {
                     *start = -(*start + *sweep);
+                }
+            }
+            Geom::Text { h, .. } => {
+                // 反転しても文字は読める向きのまま。大きさは縦の倍率に合わせる
+                if (sy.abs() - 1.0).abs() > 1e-9 {
+                    *h *= sy.abs();
+                }
+            }
+            Geom::Dim { dir, .. } => {
+                if sx < 0.0 {
+                    *dir = std::f64::consts::PI - *dir;
+                }
+                if sy < 0.0 {
+                    *dir = -*dir;
                 }
             }
             _ => {}
@@ -229,8 +407,11 @@ impl Shape {
             self.geom = Geom::Poly { pts: rect_corners(a, b).to_vec(), closed: true };
         }
         self.map_points(|p| rot(p, c, ang));
-        if let Geom::Arc { start, .. } = &mut self.geom {
-            *start += ang;
+        match &mut self.geom {
+            Geom::Arc { start, .. } => *start += ang,
+            Geom::Text { angle, .. } => *angle += ang,
+            Geom::Dim { dir, .. } => *dir += ang,
+            _ => {}
         }
     }
 
@@ -240,6 +421,7 @@ impl Shape {
             Geom::Line { a, b } => Some((b.y - a.y).atan2(b.x - a.x).to_degrees()),
             Geom::Poly { pts, closed: true } if pts.len() == 4 => Some((pts[1].y - pts[0].y).atan2(pts[1].x - pts[0].x).to_degrees()),
             Geom::Rect { .. } => Some(0.0),
+            Geom::Text { angle, .. } => Some(angle.to_degrees()),
             _ => None,
         }
     }
@@ -426,6 +608,8 @@ pub struct Doc {
     pub classes: Vec<Class>,
     pub active_layer: u32,
     pub active_class: u32,
+    /// 縮尺の分母（100 なら 1:100）
+    pub scale: f64,
 }
 
 impl Default for Doc {
@@ -436,6 +620,7 @@ impl Default for Doc {
             classes: vec![Class { id: 0, name: "一般".into(), vis: Vis::Show }],
             active_layer: 0,
             active_class: 0,
+            scale: 100.0,
         }
     }
 }
@@ -453,7 +638,7 @@ pub const FILE_EXT: &str = "pkn";
 
 impl Doc {
     pub fn to_file_string(&self) -> String {
-        let f = FileV1 { format: "PowerKnot".into(), version: 2, doc: self.clone() };
+        let f = FileV1 { format: "PowerKnot".into(), version: 3, doc: self.clone() };
         serde_json::to_string_pretty(&f).expect("serialize")
     }
 
@@ -462,7 +647,7 @@ impl Doc {
         if f.format != "PowerKnot" {
             return Err("PowerKnot のファイルではありません".into());
         }
-        if f.version > 2 {
+        if f.version > 3 {
             return Err(format!("新しい版（{}）のファイルです。アプリを更新してください", f.version));
         }
         let mut d = f.doc;
@@ -478,6 +663,9 @@ impl Doc {
                 s(Geom::Rect { a: P::new(0.0, 0.0), b: P::new(7280.0, 4550.0) }, 0.35, 0, 1),
                 s(Geom::Line { a: P::new(3640.0, 0.0), b: P::new(3640.0, 2730.0) }, 0.35, 0, 1),
                 s(Geom::Rect { a: P::new(600.0, 600.0), b: P::new(1600.0, 2600.0) }, 0.18, 0, 2),
+                s(Geom::Dim { a: P::new(0.0, 4550.0), b: P::new(7280.0, 4550.0), p: P::new(0.0, 5550.0), dir: 0.0, h: 250.0 }, 0.13, 0, 3),
+                s(Geom::Dim { a: P::new(7280.0, 0.0), b: P::new(7280.0, 4550.0), p: P::new(8280.0, 0.0), dir: std::f64::consts::FRAC_PI_2, h: 250.0 }, 0.13, 0, 3),
+                s(Geom::Text { p: P::new(0.0, -600.0), text: "1F 平面図".into(), h: 350.0, angle: 0.0 }, 0.25, 0, 0),
             ],
             layers: vec![
                 Layer { id: 1, name: "敷地".into(), vis: Vis::Gray },
@@ -487,9 +675,11 @@ impl Doc {
                 Class { id: 0, name: "一般".into(), vis: Vis::Show },
                 Class { id: 1, name: "壁".into(), vis: Vis::Show },
                 Class { id: 2, name: "家具".into(), vis: Vis::Show },
+                Class { id: 3, name: "寸法".into(), vis: Vis::Show },
             ],
             active_layer: 0,
             active_class: 1,
+            scale: 100.0,
         }
     }
 
@@ -518,6 +708,24 @@ impl Doc {
         if !class_ids.contains(&self.active_class) {
             self.active_class = 0;
         }
+        if !(self.scale > 0.0) {
+            self.scale = 100.0;
+        }
+    }
+
+    /// 縮尺を変える。文字と寸法の数字は紙の上での大きさを保つ
+    pub fn set_scale(&mut self, new_scale: f64) {
+        if !(new_scale > 0.0) || (new_scale - self.scale).abs() < 1e-12 {
+            return;
+        }
+        let k = new_scale / self.scale;
+        for s in &mut self.shapes {
+            match &mut s.geom {
+                Geom::Text { h, .. } | Geom::Dim { h, .. } | Geom::Leader { h, .. } => *h *= k,
+                _ => {}
+            }
+        }
+        self.scale = new_scale;
     }
 
     pub fn layer(&self, id: u32) -> Option<&Layer> {
@@ -702,6 +910,39 @@ mod tests {
         r.rotate_about(P::new(0.0, 0.0), 30f64.to_radians());
         assert!(matches!(r.geom, Geom::Poly { closed: true, .. }));
         assert!((r.angle_deg().unwrap() - 30.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn dimension_values() {
+        // 水平寸法: 斜めの2点でも横の長さだけを測る
+        let d = dim_parts(P::new(0.0, 0.0), P::new(3640.0, 500.0), P::new(0.0, -1000.0), 0.0, 250.0);
+        assert!((d.value - 3640.0).abs() < 1e-9);
+        assert!((d.d1.y + 1000.0).abs() < 1e-9 && (d.d2.x - 3640.0).abs() < 1e-9);
+        // 斜め寸法
+        let a = P::new(0.0, 0.0);
+        let b = P::new(300.0, 400.0);
+        let d = dim_parts(a, b, a, 0.8f64.atan2(0.6), 250.0);
+        assert!((d.value - 500.0).abs() < 1e-9);
+        // 縦寸法の数字は下から上へ読む向き
+        let d = dim_parts(P::new(0.0, 0.0), P::new(0.0, 1000.0), P::new(-500.0, 0.0), -std::f64::consts::FRAC_PI_2, 250.0);
+        assert!((d.text_angle - std::f64::consts::FRAC_PI_2).abs() < 1e-9);
+        assert_eq!(dim_label(1234567.4), "1,234,567");
+        assert_eq!(dim_label(910.0), "910");
+    }
+
+    #[test]
+    fn text_box_and_scale() {
+        let mut d = Doc::default();
+        d.shapes.push(Shape { geom: Geom::Text { p: P::new(0.0, 0.0), text: "AB\n平面図".into(), h: 250.0, angle: 0.0 }, weight: 0.25, layer: 0, class: 0 });
+        let bb = d.shapes[0].bbox();
+        assert!((bb.w() - 750.0).abs() < 1e-9); // 全角3文字
+        assert!((bb.h() - 250.0 * 2.25).abs() < 1e-9);
+        assert_eq!(d.hit(P::new(100.0, -100.0), 1.0), Some(0)); // 枠の中をクリック
+        d.set_scale(50.0);
+        let Geom::Text { h, .. } = d.shapes[0].geom else { panic!() };
+        assert!((h - 125.0).abs() < 1e-9);
+        let back = Doc::from_file_str(&d.to_file_string()).unwrap();
+        assert_eq!(back.scale, 50.0);
     }
 
     #[test]

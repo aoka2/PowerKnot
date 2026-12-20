@@ -1,4 +1,4 @@
-// PowerKnot 試作3: 線と四角を描く、スナップ、拡大と移動、情報パレット
+// PowerKnot: 2D製図ソフトの試作（画面）
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod model;
@@ -68,7 +68,35 @@ enum Tool {
     Circle,
     Arc,
     Rotate,
+    Text,
+    Dim,
+    Leader,
 }
+
+/// 寸法ツールの種類
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DimMode {
+    /// 縦横寸法: カーソルの位置で水平か垂直かを決める
+    Constrained,
+    /// 斜め寸法: 2点を結ぶ向きで測る
+    Aligned,
+}
+
+/// 図面の上で文字を打っているところ
+struct TextEditor {
+    at: P,
+    /// 引出線を作っているときは矢印の先と折れ点
+    leader: Option<(P, P)>,
+    /// 今ある図形の文字を直しているとき
+    target: Option<usize>,
+    buf: String,
+    focus: bool,
+}
+
+/// 縮尺の候補
+const SCALES: [f64; 10] = [1.0, 2.0, 5.0, 10.0, 20.0, 30.0, 50.0, 100.0, 200.0, 500.0];
+/// 1ポイント = 0.3528 mm
+const PT_MM: f64 = 0.3528;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EditMode {
@@ -136,6 +164,10 @@ struct App {
     nav_tab: NavTab,
     name_dialog: Option<NameDialog>,
     delete_layer: Option<DeleteLayer>,
+    // 文字と寸法
+    dim_mode: DimMode,
+    text_pt: f64,
+    text_edit: Option<TextEditor>,
 }
 
 /// 裏に回っているタブの中身
@@ -198,6 +230,9 @@ impl App {
             quit_now: false,
             message: None,
             shown_title: String::new(),
+            dim_mode: DimMode::Constrained,
+            text_pt: 10.0,
+            text_edit: None,
             nav_tab: NavTab::default(),
             name_dialog: None,
             delete_layer: None,
@@ -207,6 +242,7 @@ impl App {
     // ---------------- タブ ----------------
 
     fn take_state(&mut self) -> TabState {
+        self.text_edit = None;
         TabState {
             doc: std::mem::take(&mut self.doc),
             selected: std::mem::take(&mut self.selected),
@@ -581,14 +617,82 @@ impl App {
                 }
                 Some(Geom::Arc { c: a, r, start, sweep })
             }
-            Tool::Select | Tool::Rotate => None,
+            Tool::Dim => {
+                let s2 = second?;
+                Some(Geom::Dim { a, b: s2, p: b, dir: self.dim_dir(a, s2, b), h: self.text_h() })
+            }
+            Tool::Leader => Some(Geom::Leader { a, b, text: String::new(), h: self.text_h() }),
+            Tool::Select | Tool::Rotate | Tool::Text => None,
         }
+    }
+
+    /// 新しく作る文字の高さ（図面上の mm）
+    fn text_h(&self) -> f64 {
+        self.text_pt * PT_MM * self.doc.scale
+    }
+
+    /// 寸法を測る向き。縦横寸法は、寸法線を置く点 c が2点の上下にあれば水平、左右にあれば垂直
+    fn dim_dir(&self, a: P, b: P, c: P) -> f64 {
+        if self.dim_mode == DimMode::Aligned {
+            return (b.y - a.y).atan2(b.x - a.x);
+        }
+        let out = |v: f64, lo: f64, hi: f64| if v < lo { lo - v } else if v > hi { v - hi } else { 0.0 };
+        let ox = out(c.x, a.x.min(b.x), a.x.max(b.x));
+        let oy = out(c.y, a.y.min(b.y), a.y.max(b.y));
+        let horizontal = if ox == 0.0 && oy == 0.0 { (b.x - a.x).abs() >= (b.y - a.y).abs() } else { oy >= ox };
+        if horizontal { 0.0 } else { std::f64::consts::FRAC_PI_2 }
+    }
+
+    /// 文字入力を終える。中身が空なら作らない（今ある文字なら消す）
+    fn commit_text(&mut self) {
+        let Some(ed) = self.text_edit.take() else { return };
+        let text = ed.buf.trim_end_matches('\n').to_owned();
+        if let Some(i) = ed.target {
+            if i >= self.doc.shapes.len() {
+                return;
+            }
+            self.checkpoint();
+            if text.trim().is_empty() {
+                self.doc.shapes.remove(i);
+                self.selected.clear();
+            } else {
+                match &mut self.doc.shapes[i].geom {
+                    Geom::Text { text: t, .. } | Geom::Leader { text: t, .. } => *t = text,
+                    _ => {}
+                }
+            }
+            self.in_edit = false;
+            return;
+        }
+        if text.trim().is_empty() {
+            return;
+        }
+        let h = self.text_h();
+        let geom = match ed.leader {
+            Some((a, b)) => Geom::Leader { a, b, text, h },
+            None => Geom::Text { p: ed.at, text, h, angle: 0.0 },
+        };
+        self.checkpoint();
+        self.doc.shapes.push(Shape { geom, weight: self.new_weight.min(0.18), layer: self.doc.active_layer, class: self.doc.active_class });
+        self.selected = vec![self.doc.shapes.len() - 1];
+        self.in_edit = false;
+    }
+
+    /// 選択ツールでダブルクリックした文字を直す
+    fn edit_existing_text(&mut self, i: usize) {
+        let (at, buf) = match &self.doc.shapes[i].geom {
+            Geom::Text { p, text, .. } => (*p, text.clone()),
+            Geom::Leader { a, b, text, h } => (leader_parts(*a, *b, text, *h).1, text.clone()),
+            _ => return,
+        };
+        self.text_edit = Some(TextEditor { at, leader: None, target: Some(i), buf, focus: true });
     }
 
     /// 道具ごとに必要なクリックの数
     fn clicks_needed(&self) -> usize {
         match self.tool {
-            Tool::Arc | Tool::Rotate => 3,
+            Tool::Arc | Tool::Rotate | Tool::Dim => 3,
+            Tool::Text => 1,
             _ => 2,
         }
     }
@@ -607,9 +711,16 @@ impl App {
         if a.dist(b) < 1e-6 {
             return;
         }
+        if self.tool == Tool::Leader {
+            // 2点目を決めたら、続けて文字を打つ
+            let (_, tl) = leader_parts(a, b, "", self.text_h());
+            self.text_edit = Some(TextEditor { at: tl, leader: Some((a, b)), target: None, buf: String::new(), focus: true });
+            return;
+        }
         let Some(geom) = self.make_geom(a, second, b) else { return };
+        let weight = if self.tool == Tool::Dim { self.new_weight.min(0.13) } else { self.new_weight };
         self.checkpoint();
-        self.doc.shapes.push(Shape { geom, weight: self.new_weight, layer: self.doc.active_layer, class: self.doc.active_class });
+        self.doc.shapes.push(Shape { geom, weight, layer: self.doc.active_layer, class: self.doc.active_class });
         self.selected = vec![self.doc.shapes.len() - 1];
     }
 
@@ -693,6 +804,7 @@ impl App {
         self.start = None;
         self.moving_from = None;
         self.in_edit = false;
+        self.text_edit = None;
     }
 
     fn copy(&mut self, ctx: &egui::Context) {
@@ -745,24 +857,33 @@ impl App {
         {
             return; // 数値入力中や確認中はショートカットを効かせない
         }
+        let before = self.tool;
+        // 道具のキー。修飾キーは押した瞬間のものを見る（Alt+1 を取りこぼさないように）
         ctx.input(|i| {
-            if i.key_pressed(egui::Key::X) {
-                self.tool = Tool::Select;
-                self.start = None;
-            }
-            if i.key_pressed(egui::Key::Num2) {
-                self.tool = Tool::Line;
-            }
-            if i.key_pressed(egui::Key::Num4) {
-                self.tool = Tool::Rect;
-            }
-            if i.key_pressed(egui::Key::Num6) {
-                self.tool = Tool::Circle;
-            }
-            if i.key_pressed(egui::Key::Num3) {
-                self.tool = Tool::Arc;
+            for e in &i.events {
+                let egui::Event::Key { key, pressed: true, modifiers, .. } = e else { continue };
+                if modifiers.command {
+                    continue;
+                }
+                let t = match (key, modifiers.alt) {
+                    (egui::Key::Num1, true) => Tool::Leader,
+                    (_, true) => continue,
+                    (egui::Key::Num1, _) => Tool::Text,
+                    (egui::Key::N, _) => Tool::Dim,
+                    (egui::Key::X, _) => Tool::Select,
+                    (egui::Key::Num2, _) => Tool::Line,
+                    (egui::Key::Num4, _) => Tool::Rect,
+                    (egui::Key::Num6, _) => Tool::Circle,
+                    (egui::Key::Num3, _) => Tool::Arc,
+                    _ => continue,
+                };
+                self.tool = t;
             }
         });
+        if before != self.tool {
+            self.start = None;
+            self.second = None;
+        }
         let (esc, del, all) = ctx.input(|i| {
             (
                 i.key_pressed(egui::Key::Escape),
@@ -950,7 +1071,24 @@ impl App {
         ui.horizontal(|ui| {
             self.active_combos(ui);
             ui.separator();
-            ui.label("縮尺  1:100");
+            ui.label("縮尺");
+            let cur = self.doc.scale;
+            let mut pick = cur;
+            egui::ComboBox::from_id_salt("scale")
+                .selected_text(format!("1:{}", cur))
+                .width(70.0)
+                .show_ui(ui, |ui| {
+                    for sc in SCALES {
+                        ui.selectable_value(&mut pick, sc, format!("1:{sc}"));
+                    }
+                })
+                .response
+                .on_hover_text("縮尺を変えても、文字と寸法の数字は紙の上で同じ大きさのまま");
+            if pick != cur {
+                self.checkpoint();
+                self.doc.set_scale(pick);
+                self.in_edit = false;
+            }
             ui.label("単位  mm");
             ui.separator();
             ui.label(format!("ズーム  1px = {:.1} mm", 1.0 / self.zoom));
@@ -973,12 +1111,23 @@ impl App {
         ui.strong("加工");
         ui.add_space(4.0);
         ui.selectable_value(&mut self.tool, Tool::Rotate, "回転");
+        ui.add_space(8.0);
+        ui.strong("注釈");
+        ui.add_space(4.0);
+        ui.selectable_value(&mut self.tool, Tool::Text, "文字          1");
+        ui.selectable_value(&mut self.tool, Tool::Dim, "寸法          N");
+        if self.tool == Tool::Dim {
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                ui.selectable_value(&mut self.dim_mode, DimMode::Constrained, "縦横").on_hover_text("水平か垂直に測る");
+                ui.selectable_value(&mut self.dim_mode, DimMode::Aligned, "斜め").on_hover_text("2点を結ぶ向きで測る");
+            });
+        }
+        ui.selectable_value(&mut self.tool, Tool::Leader, "引出線   Alt+1");
         if before != self.tool {
             self.start = None;
             self.second = None;
         }
-        ui.add_space(12.0);
-        ui.weak("寸法・文字は\n次の段階で追加");
     }
 
     fn info_palette(&mut self, ui: &mut egui::Ui) {
@@ -1022,17 +1171,26 @@ impl App {
         let anchor = bb.ref_point(self.ref_point);
         let (mut w, mut h, mut x, mut y) = (bb.w(), bb.h(), anchor.x, anchor.y);
 
-        ui.separator();
-        ui.strong("大きさ");
+        // 文字・寸法・引出線だけを選んでいるときは「大きさ」の代わりに中身を見せる
+        let only_ann = self
+            .selected
+            .iter()
+            .all(|&i| matches!(self.doc.shapes[i].geom, Geom::Text { .. } | Geom::Dim { .. } | Geom::Leader { .. }));
         let mut size_changed = false;
-        egui::Grid::new("size").num_columns(2).show(ui, |ui| {
-            ui.label("幅");
-            size_changed |= ui.add(egui::DragValue::new(&mut w).speed(5.0).range(0.0..=1e7).suffix(" mm")).changed();
-            ui.end_row();
-            ui.label("高さ");
-            size_changed |= ui.add(egui::DragValue::new(&mut h).speed(5.0).range(0.0..=1e7).suffix(" mm")).changed();
-            ui.end_row();
-        });
+        if only_ann {
+            self.annotation_info(ui);
+        } else {
+            ui.separator();
+            ui.strong("大きさ");
+            egui::Grid::new("size").num_columns(2).show(ui, |ui| {
+                ui.label("幅");
+                size_changed |= ui.add(egui::DragValue::new(&mut w).speed(5.0).range(0.0..=1e7).suffix(" mm")).changed();
+                ui.end_row();
+                ui.label("高さ");
+                size_changed |= ui.add(egui::DragValue::new(&mut h).speed(5.0).range(0.0..=1e7).suffix(" mm")).changed();
+                ui.end_row();
+            });
+        }
 
         ui.separator();
         ui.strong("位置");
@@ -1110,6 +1268,53 @@ impl App {
         }
     }
 
+    /// 情報パレット: 文字の中身、寸法の値
+    fn annotation_info(&mut self, ui: &mut egui::Ui) {
+        if self.selected.len() != 1 {
+            return;
+        }
+        let i = self.selected[0];
+        ui.separator();
+        match &self.doc.shapes[i].geom {
+            Geom::Text { text, .. } | Geom::Leader { text, .. } => {
+                ui.strong("文字");
+                let mut t = text.clone();
+                let r = ui.add(egui::TextEdit::multiline(&mut t).desired_rows(2).desired_width(f32::INFINITY));
+                if r.changed() && !t.trim().is_empty() {
+                    self.checkpoint();
+                    if let Geom::Text { text, .. } | Geom::Leader { text, .. } = &mut self.doc.shapes[i].geom {
+                        *text = t;
+                    }
+                }
+                ui.weak("図面の文字はダブルクリックでも直せます");
+            }
+            Geom::Dim { a, b, p, dir, h } => {
+                let d = dim_parts(*a, *b, *p, *dir, *h);
+                ui.strong("寸法");
+                let kind = {
+                    let deg = dir.to_degrees().rem_euclid(180.0);
+                    if deg.abs() < 1e-6 || (deg - 180.0).abs() < 1e-6 {
+                        "水平"
+                    } else if (deg - 90.0).abs() < 1e-6 {
+                        "垂直"
+                    } else {
+                        "斜め"
+                    }
+                };
+                egui::Grid::new("dim").num_columns(2).show(ui, |ui| {
+                    ui.label("長さ");
+                    ui.label(format!("{} mm", dim_label(d.value)));
+                    ui.end_row();
+                    ui.label("向き");
+                    ui.label(kind);
+                    ui.end_row();
+                });
+                ui.weak("測った図形を動かしたら、寸法も選んで一緒に動かしてください（連動は後で）");
+            }
+            _ => {}
+        }
+    }
+
     fn attr_palette(&mut self, ui: &mut egui::Ui) {
         ui.strong("属性パレット");
         ui.add_space(4.0);
@@ -1137,6 +1342,41 @@ impl App {
                 self.checkpoint();
                 for &i in &self.selected {
                     self.doc.shapes[i].weight = cur;
+                }
+            }
+        }
+        // 文字の大きさ（ポイント、紙の上で）。選んでいる文字・寸法があればそれを変える
+        let ann: Vec<usize> = self
+            .selected
+            .iter()
+            .copied()
+            .filter(|&i| matches!(self.doc.shapes[i].geom, Geom::Text { .. } | Geom::Dim { .. } | Geom::Leader { .. }))
+            .collect();
+        let to_pt = |h: f64, sc: f64| h / (PT_MM * sc);
+        let mut pt = match ann.first().map(|&i| &self.doc.shapes[i].geom) {
+            Some(Geom::Text { h, .. } | Geom::Dim { h, .. } | Geom::Leader { h, .. }) => (to_pt(*h, self.doc.scale) * 10.0).round() / 10.0,
+            _ => self.text_pt,
+        };
+        let before_pt = pt;
+        ui.horizontal(|ui| {
+            ui.label("文字の大きさ");
+            ui.add(egui::DragValue::new(&mut pt).range(1.0..=500.0).speed(0.2).max_decimals(1).suffix(" pt"));
+            egui::ComboBox::from_id_salt("pt").selected_text("").width(20.0).show_ui(ui, |ui| {
+                for v in [6.0, 7.0, 8.0, 9.0, 10.0, 12.0, 14.0, 18.0, 24.0, 36.0] {
+                    ui.selectable_value(&mut pt, v, format!("{v} pt"));
+                }
+            });
+        });
+        if pt != before_pt {
+            if ann.is_empty() {
+                self.text_pt = pt;
+            } else {
+                self.checkpoint();
+                let h_new = pt * PT_MM * self.doc.scale;
+                for i in ann {
+                    if let Geom::Text { h, .. } | Geom::Dim { h, .. } | Geom::Leader { h, .. } = &mut self.doc.shapes[i].geom {
+                        *h = h_new;
+                    }
                 }
             }
         }
@@ -1255,11 +1495,32 @@ impl App {
 
         let (pressed, released) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_released()));
         let pan_mode = space;
+        // 文字を打っている途中で図面をクリックしたら、その文字を確定する（そのクリックでは何も始めない）
+        let pressed = if pressed && hover.is_some() && self.text_edit.is_some() {
+            self.commit_text();
+            false
+        } else {
+            pressed
+        };
+        if resp.double_clicked() && self.tool == Tool::Select {
+            if let Some(h) = hover {
+                if let Some(i) = self.doc.hit(self.to_world(rect, h), 6.0 / self.zoom) {
+                    self.moving_from = None;
+                    self.move_origin = None;
+                    self.edit_existing_text(i);
+                }
+            }
+        }
 
         if let (Some(h), Some(sn)) = (hover, snap.as_ref()) {
             if !pan_mode {
                 match self.tool {
-                    Tool::Line | Tool::Rect | Tool::Circle | Tool::Arc | Tool::Rotate => {
+                    Tool::Text => {
+                        if pressed {
+                            self.text_edit = Some(TextEditor { at: sn.p, leader: None, target: None, buf: String::new(), focus: true });
+                        }
+                    }
+                    Tool::Line | Tool::Rect | Tool::Circle | Tool::Arc | Tool::Rotate | Tool::Dim | Tool::Leader => {
                         if pressed {
                             if self.tool == Tool::Rotate && self.start.is_none() && self.selected.is_empty() {
                                 self.message = Some("先に回す図形を選んでください（選択ツール X）".into());
@@ -1365,6 +1626,22 @@ impl App {
                         let d = (d + 180.0).rem_euclid(360.0) - 180.0;
                         format!("回転 {d:.1}°")
                     }
+                    (Tool::Dim, None) => {
+                        painter.line_segment([sa, sp], guide);
+                        format!("長さ {}", dim_label(a.dist(sn.p)))
+                    }
+                    (Tool::Dim, Some(b)) => {
+                        let d = dim_parts(a, b, sn.p, self.dim_dir(a, b, sn.p), self.text_h());
+                        let preview = Shape { geom: Geom::Dim { a, b, p: sn.p, dir: self.dim_dir(a, b, sn.p), h: self.text_h() }, weight: 0.13, layer: 0, class: 0 };
+                        self.paint_shape(&painter, rect, &preview, stroke);
+                        format!("寸法 {}", dim_label(d.value))
+                    }
+                    (Tool::Leader, _) => {
+                        if let Some(geom) = self.make_geom(a, None, sn.p) {
+                            self.paint_shape(&painter, rect, &Shape { geom, weight: 0.13, layer: 0, class: 0 }, stroke);
+                        }
+                        "文字を置く所をクリック".to_owned()
+                    }
                     (Tool::Arc, None) => {
                         painter.line_segment([sa, sp], guide);
                         format!("半径 {:.0}  始まり {:.1}°", a.dist(sn.p), deg(sn.p))
@@ -1454,6 +1731,8 @@ impl App {
             }
         }
 
+        self.text_editor(ui, &painter, rect);
+
         let hint = match (self.tool, self.start.is_some()) {
             (Tool::Circle, false) => "クリックで中心。ドラッグかもう一度クリックで半径",
             (Tool::Circle, true) => "クリックで半径を決める。Escで取り消し",
@@ -1461,7 +1740,12 @@ impl App {
             (Tool::Arc, true) => "始まりの点、終わりの点の順にクリック。Shiftで角度を固定。Escで取り消し",
             (Tool::Rotate, false) => "選んだ図形を回します。クリックで回転の中心 → 基準の向き → 回したい向き",
             (Tool::Rotate, true) => "基準の向き、回したい向きの順にクリック。Shiftで角度を固定。Escで取り消し",
-            (Tool::Select, _) => "クリックで選択（Shiftで追加）、何もない所からドラッグで範囲選択。図形のドラッグで移動。Deleteで削除",
+            (Tool::Text, _) => "クリックした所に文字を打ちます。Enterで確定、Shift+Enterで改行、Escで取り消し",
+            (Tool::Dim, false) => "測る1点目、2点目、寸法線を置く所の順にクリック（縦横寸法はカーソルの位置で水平か垂直か決まる）",
+            (Tool::Dim, true) => "2点目、寸法線を置く所の順にクリック。Escで取り消し",
+            (Tool::Leader, false) => "クリックで矢印の先 → 文字を置く所。そのあと文字を打つ",
+            (Tool::Leader, true) => "文字を置く所をクリック。Escで取り消し",
+            (Tool::Select, _) => "クリックで選択（Shiftで追加）、文字はダブルクリックで直す。何もない所からドラッグで範囲選択。図形のドラッグで移動。Deleteで削除",
             (_, false) => "クリックで始点。ホイールで拡大縮小、中ボタンかスペース＋ドラッグで移動",
             (_, true) => "クリックで終点。Shiftで垂直・水平・斜め（四角形は正方形）。Escで取り消し",
         };
@@ -1474,7 +1758,31 @@ impl App {
 
     /// 図形を1つ描く。円と円弧は拡大しても角ばらないように画面の大きさに合わせて細かく描く
     fn paint_shape(&self, painter: &egui::Painter, rect: Rect, s: &Shape, stroke: Stroke) {
+        let seg = |a: P, b: P| painter.line_segment([self.to_screen(rect, a), self.to_screen(rect, b)], stroke);
         match &s.geom {
+            Geom::Text { p, text, h, angle } => {
+                self.paint_text(painter, rect, *p, text, *h, *angle, stroke.color, false);
+            }
+            Geom::Dim { a, b, p, dir, h } => {
+                let d = dim_parts(*a, *b, *p, *dir, *h);
+                let thin = Stroke::new(stroke.width.min(1.0), stroke.color);
+                for (x, y) in [(d.d1, d.d2), d.ext[0], d.ext[1]] {
+                    painter.line_segment([self.to_screen(rect, x), self.to_screen(rect, y)], thin);
+                }
+                self.paint_arrow(painter, rect, d.d1, d.d2, *h, stroke.color);
+                self.paint_arrow(painter, rect, d.d2, d.d1, *h, stroke.color);
+                // 数字は寸法線の中央の上。text_at は文字の下の真ん中
+                let up = P::new(-d.text_angle.sin(), d.text_angle.cos());
+                let top_mid = P::new(d.text_at.x + up.x * h, d.text_at.y + up.y * h);
+                self.paint_text(painter, rect, top_mid, &dim_label(d.value), *h, d.text_angle, stroke.color, true);
+            }
+            Geom::Leader { a, b, text, h } => {
+                let (e, tl) = leader_parts(*a, *b, text, *h);
+                seg(*a, *b);
+                seg(*b, e);
+                self.paint_arrow(painter, rect, *a, *b, *h, stroke.color);
+                self.paint_text(painter, rect, tl, text, *h, 0.0, stroke.color, false);
+            }
             Geom::Circle { c, r } => {
                 painter.circle_stroke(self.to_screen(rect, *c), (*r * self.zoom) as f32, stroke);
             }
@@ -1488,6 +1796,118 @@ impl App {
                     painter.line_segment([self.to_screen(rect, a), self.to_screen(rect, b)], stroke);
                 }
             }
+        }
+    }
+
+    /// 図面の上で文字を打つ欄。打っている文字は図面の大きさで薄く見せる
+    fn text_editor(&mut self, ui: &mut egui::Ui, painter: &egui::Painter, rect: Rect) {
+        let Some(mut ed) = self.text_edit.take() else { return };
+        let ctx = ui.ctx().clone();
+        // 修飾キーは押した瞬間のものを見る（素早い入力で Shift を取りこぼさないように）
+        let (enter, esc) = ctx.input(|i| {
+            let enter = i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. } if !modifiers.shift));
+            (enter, i.key_pressed(egui::Key::Escape))
+        });
+        let h = match ed.target.and_then(|i| self.doc.shapes.get(i)) {
+            Some(Shape { geom: Geom::Text { h, .. } | Geom::Leader { h, .. }, .. }) => *h,
+            _ => self.text_pt * PT_MM * self.doc.scale,
+        };
+        let at_screen = self.to_screen(rect, ed.at);
+        let below = (text_height(&ed.buf, h) * self.zoom) as f32 + 8.0;
+        let mut done = false;
+        let mut cancel = false;
+        egui::Area::new(egui::Id::unique("text_editor"))
+            .fixed_pos(at_screen + Vec2::new(0.0, below))
+            .order(egui::Order::Foreground)
+            .show(&ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    let te = egui::TextEdit::multiline(&mut ed.buf)
+                        .desired_rows(1)
+                        .desired_width(260.0)
+                        .hint_text("文字を入力")
+                        .return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter));
+                    let r = ui.add(te);
+                    if ed.focus {
+                        r.request_focus();
+                        ed.focus = false;
+                    }
+                    if r.has_focus() && enter {
+                        done = true;
+                    }
+                    if esc {
+                        cancel = true;
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.small_button("確定").clicked() {
+                            done = true;
+                        }
+                        if ui.small_button("取り消し").clicked() {
+                            cancel = true;
+                        }
+                        ui.weak("Enter 確定 / Shift+Enter 改行");
+                    });
+                });
+            });
+        let ghost = Color32::from_rgba_unmultiplied(29, 78, 216, 150);
+        if let Some((a, b)) = ed.leader {
+            let s = Shape { geom: Geom::Leader { a, b, text: ed.buf.clone(), h }, weight: 0.13, layer: 0, class: 0 };
+            self.paint_shape(painter, rect, &s, Stroke::new(1.0, ghost));
+        } else if ed.target.is_none() {
+            self.paint_text(painter, rect, ed.at, &ed.buf, h, 0.0, ghost, false);
+            let sp = self.to_screen(rect, ed.at);
+            painter.line_segment([sp, sp + Vec2::new(0.0, (h * self.zoom) as f32)], Stroke::new(1.5, ghost));
+        }
+        if !cancel {
+            self.text_edit = Some(ed);
+            if done {
+                self.commit_text();
+            }
+        }
+    }
+
+    /// 塗った矢印。tip が先、from の方へ伸びる
+    fn paint_arrow(&self, painter: &egui::Painter, rect: Rect, tip: P, from: P, h: f64, color: Color32) {
+        let l = tip.dist(from);
+        if l < 1e-9 {
+            return;
+        }
+        let (ux, uy) = ((from.x - tip.x) / l, (from.y - tip.y) / l);
+        let len = h * 0.8;
+        let wid = h * 0.22;
+        let base = P::new(tip.x + ux * len, tip.y + uy * len);
+        let pts = [tip, P::new(base.x - uy * wid, base.y + ux * wid), P::new(base.x + uy * wid, base.y - ux * wid)];
+        painter.add(egui::Shape::convex_polygon(pts.iter().map(|&q| self.to_screen(rect, q)).collect(), color, Stroke::NONE));
+    }
+
+    /// 文字を描く。top は1行目の左上（center なら上の真ん中）、h は1行の高さ（mm）、angle は反時計回り
+    #[allow(clippy::too_many_arguments)]
+    fn paint_text(&self, painter: &egui::Painter, rect: Rect, top: P, text: &str, h: f64, angle: f64, color: Color32, center: bool) {
+        let px = (h * self.zoom) as f32;
+        if px < 1.0 {
+            return;
+        }
+        // 文字は決まった大きさで組んでから拡大する（大きさが毎回変わると文字の画像が増え続けるため）
+        let base = px.round().clamp(4.0, 64.0);
+        let k = px / base;
+        let screen_ang = -angle as f32;
+        let (sn, cs) = screen_ang.sin_cos();
+        let rotv = |v: Vec2| Vec2::new(v.x * cs - v.y * sn, v.x * sn + v.y * cs);
+        let origin = self.to_screen(rect, top);
+        for (li, line) in text.split('\n').enumerate() {
+            if line.is_empty() {
+                continue;
+            }
+            let galley = painter.layout_no_wrap(line.to_owned(), FontId::proportional(base), color);
+            let gsize = galley.size() * k;
+            // 行の高さには上下の余白があるので、文字の高さ h の枠の中に収まるよう少し上へずらす
+            let mut local = Vec2::new(0.0, li as f32 * px * LINE_GAP as f32 - (gsize.y - px) / 2.0);
+            if center {
+                local.x -= gsize.x / 2.0;
+            }
+            let pos = origin + rotv(local);
+            let mut ts = egui::epaint::TextShape::new(Pos2::ZERO, galley, color);
+            ts.transform(egui::emath::TSTransform::new(pos.to_vec2(), k));
+            painter.add(ts.with_angle(screen_ang));
         }
     }
 
