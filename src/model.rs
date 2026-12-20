@@ -1,7 +1,9 @@
 //! 図形データと計算（画面とは切り離した土台）。
 //! 座標の単位は mm、Y は上向きがプラス。
 
-#[derive(Clone, Copy, Debug, PartialEq, Default)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Default, Serialize, Deserialize)]
 pub struct P {
     pub x: f64,
     pub y: f64,
@@ -19,13 +21,14 @@ impl P {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type")]
 pub enum Geom {
     Line { a: P, b: P },
     Rect { a: P, b: P }, // 対角の2点
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Shape {
     pub geom: Geom,
     /// 線の太さ（mm、印刷時の太さ）
@@ -203,12 +206,39 @@ pub fn dist_to_segment(p: P, a: P, b: P) -> f64 {
     p.dist(P::new(a.x + t * dx, a.y + t * dy))
 }
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 pub struct Doc {
     pub shapes: Vec<Shape>,
 }
 
+/// 保存ファイル（.pkn）の中身。中身は読みやすい JSON
+#[derive(Serialize, Deserialize)]
+struct FileV1 {
+    format: String,
+    version: u32,
+    #[serde(flatten)]
+    doc: Doc,
+}
+
+pub const FILE_EXT: &str = "pkn";
+
 impl Doc {
+    pub fn to_file_string(&self) -> String {
+        let f = FileV1 { format: "PowerKnot".into(), version: 1, doc: self.clone() };
+        serde_json::to_string_pretty(&f).expect("serialize")
+    }
+
+    pub fn from_file_str(s: &str) -> Result<Doc, String> {
+        let f: FileV1 = serde_json::from_str(s).map_err(|e| format!("ファイルを読めませんでした: {e}"))?;
+        if f.format != "PowerKnot" {
+            return Err("PowerKnot のファイルではありません".into());
+        }
+        if f.version > 1 {
+            return Err(format!("新しい版（{}）のファイルです。アプリを更新してください", f.version));
+        }
+        Ok(f.doc)
+    }
+
     pub fn sample() -> Self {
         let w = 0.35;
         let s = |g| Shape { geom: g, weight: w };
@@ -265,6 +295,16 @@ mod tests {
         assert!(q.y.abs() < 1e-9);
         let q = constrain_square(a, P::new(30.0, -10.0));
         assert_eq!((q.x, q.y), (30.0, -30.0));
+    }
+
+    #[test]
+    fn file_round_trip() {
+        let d = Doc::sample();
+        let s = d.to_file_string();
+        assert!(s.contains("\"format\": \"PowerKnot\""));
+        let back = Doc::from_file_str(&s).unwrap();
+        assert_eq!(back.shapes.len(), d.shapes.len());
+        assert!(Doc::from_file_str("{\"format\":\"x\",\"version\":1,\"shapes\":[]}").is_err());
     }
 
     #[test]

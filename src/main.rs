@@ -1,4 +1,4 @@
-// PowerKnot 試作2: 線と四角を描く、スナップ、拡大と移動、情報パレット
+// PowerKnot 試作3: 線と四角を描く、スナップ、拡大と移動、情報パレット
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod model;
@@ -8,11 +8,12 @@ const CLIP_MARK: &str = "PowerKnot図形:";
 use eframe::egui;
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 use model::*;
+use std::path::{Path, PathBuf};
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("PowerKnot（試作2）")
+            .with_title("PowerKnot")
             .with_inner_size([1400.0, 860.0]),
         ..Default::default()
     };
@@ -22,7 +23,12 @@ fn main() -> eframe::Result {
         Box::new(|cc| {
             setup_fonts(&cc.egui_ctx);
             cc.egui_ctx.set_theme(egui::Theme::Light);
-            Ok(Box::new(App::new()))
+            let mut app = App::new();
+            // ファイルをダブルクリックして起動したときなど、渡されたファイルを開く
+            for a in std::env::args().skip(1) {
+                app.open_path(Path::new(&a));
+            }
+            Ok(Box::new(app))
         }),
     )
 }
@@ -104,6 +110,33 @@ struct App {
     // Shift で描く角度の刻み
     angle_step: f64,
     move_origin: Option<P>,
+    // 開いている図面（タブ）。active 番目の中身は App 本体が持っている
+    path: Option<PathBuf>,
+    title: String,
+    dirty: bool,
+    tabs: Vec<TabState>,
+    active: usize,
+    untitled_no: u32,
+    pending_close: Option<usize>,
+    confirm_quit: bool,
+    quit_now: bool,
+    message: Option<String>,
+    shown_title: String,
+}
+
+/// 裏に回っているタブの中身
+#[derive(Default)]
+struct TabState {
+    doc: Doc,
+    selected: Vec<usize>,
+    center: P,
+    zoom: f64,
+    undo: Vec<Doc>,
+    redo: Vec<Doc>,
+    fit_all: bool,
+    path: Option<PathBuf>,
+    title: String,
+    dirty: bool,
 }
 
 impl App {
@@ -135,6 +168,311 @@ impl App {
             clipboard: vec![],
             angle_step: 45.0,
             move_origin: None,
+            path: None,
+            title: "見本".into(),
+            dirty: false,
+            tabs: vec![TabState::default()],
+            active: 0,
+            untitled_no: 1,
+            pending_close: None,
+            confirm_quit: false,
+            quit_now: false,
+            message: None,
+            shown_title: String::new(),
+        }
+    }
+
+    // ---------------- タブ ----------------
+
+    fn take_state(&mut self) -> TabState {
+        TabState {
+            doc: std::mem::take(&mut self.doc),
+            selected: std::mem::take(&mut self.selected),
+            center: self.center,
+            zoom: self.zoom,
+            undo: std::mem::take(&mut self.undo),
+            redo: std::mem::take(&mut self.redo),
+            fit_all: self.fit_all,
+            path: self.path.take(),
+            title: std::mem::take(&mut self.title),
+            dirty: self.dirty,
+        }
+    }
+
+    fn put_state(&mut self, t: TabState) {
+        self.doc = t.doc;
+        self.selected = t.selected;
+        self.center = t.center;
+        self.zoom = if t.zoom > 0.0 { t.zoom } else { 0.12 };
+        self.undo = t.undo;
+        self.redo = t.redo;
+        self.fit_all = t.fit_all;
+        self.path = t.path;
+        self.title = t.title;
+        self.dirty = t.dirty;
+        self.start = None;
+        self.moving_from = None;
+        self.move_origin = None;
+        self.in_edit = false;
+    }
+
+    fn switch_to(&mut self, j: usize) {
+        if j == self.active || j >= self.tabs.len() {
+            return;
+        }
+        let cur = self.take_state();
+        self.tabs[self.active] = cur;
+        self.active = j;
+        let t = std::mem::take(&mut self.tabs[j]);
+        self.put_state(t);
+    }
+
+    fn new_tab(&mut self, doc: Doc, path: Option<PathBuf>, title: String) {
+        let cur = self.take_state();
+        self.tabs[self.active] = cur;
+        self.tabs.push(TabState::default());
+        self.active = self.tabs.len() - 1;
+        self.put_state(TabState { doc, path, title, fit_all: true, zoom: 0.12, ..Default::default() });
+    }
+
+    fn new_untitled(&mut self) {
+        self.untitled_no += 1;
+        let t = format!("無題{}", self.untitled_no);
+        self.new_tab(Doc::default(), None, t);
+    }
+
+    fn tab_title(&self, i: usize) -> (&str, bool) {
+        if i == self.active {
+            (&self.title, self.dirty)
+        } else {
+            (&self.tabs[i].title, self.tabs[i].dirty)
+        }
+    }
+
+    /// 未保存なら確認を出し、そうでなければすぐ閉じる
+    fn request_close(&mut self, i: usize) {
+        if self.tab_title(i).1 {
+            self.pending_close = Some(i);
+        } else {
+            self.close_tab(i);
+        }
+    }
+
+    fn close_tab(&mut self, i: usize) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        if self.tabs.len() == 1 {
+            // 最後の1枚は、空の無題に置き換える
+            self.untitled_no += 1;
+            let t = format!("無題{}", self.untitled_no);
+            self.put_state(TabState { title: t, zoom: 0.12, fit_all: true, ..Default::default() });
+            return;
+        }
+        if i == self.active {
+            self.tabs.remove(i);
+            self.active = i.min(self.tabs.len() - 1);
+            let t = std::mem::take(&mut self.tabs[self.active]);
+            self.put_state(t);
+        } else {
+            self.tabs.remove(i);
+            if i < self.active {
+                self.active -= 1;
+            }
+        }
+    }
+
+    // ---------------- 保存・開く ----------------
+
+    /// 保存できたら true
+    fn save(&mut self, save_as: bool) -> bool {
+        let path = match (&self.path, save_as) {
+            (Some(p), false) => p.clone(),
+            _ => {
+                let mut dlg = rfd::FileDialog::new()
+                    .add_filter("PowerKnot 図面", &[FILE_EXT])
+                    .set_file_name(format!("{}.{FILE_EXT}", self.title));
+                if let Some(dir) = self.path.as_ref().and_then(|p| p.parent()) {
+                    dlg = dlg.set_directory(dir);
+                }
+                match dlg.save_file() {
+                    Some(mut p) => {
+                        if p.extension().is_none() {
+                            p.set_extension(FILE_EXT);
+                        }
+                        p
+                    }
+                    None => return false,
+                }
+            }
+        };
+        match std::fs::write(&path, self.doc.to_file_string()) {
+            Ok(()) => {
+                self.title = file_title(&path);
+                self.path = Some(path);
+                self.dirty = false;
+                true
+            }
+            Err(e) => {
+                self.message = Some(format!("保存できませんでした: {e}"));
+                false
+            }
+        }
+    }
+
+    fn open_dialog(&mut self) {
+        let dlg = rfd::FileDialog::new().add_filter("PowerKnot 図面", &[FILE_EXT]);
+        if let Some(paths) = dlg.pick_files() {
+            for p in paths {
+                self.open_path(&p);
+            }
+        }
+    }
+
+    fn open_path(&mut self, p: &Path) {
+        // すでに開いていれば、そのタブに切り替えるだけ
+        let same = |q: &Option<PathBuf>| q.as_deref() == Some(p);
+        if same(&self.path) {
+            return;
+        }
+        if let Some(j) = self.tabs.iter().position(|t| same(&t.path)) {
+            self.switch_to(j);
+            return;
+        }
+        let text = match std::fs::read_to_string(p) {
+            Ok(t) => t,
+            Err(e) => {
+                self.message = Some(format!("開けませんでした: {e}"));
+                return;
+            }
+        };
+        match Doc::from_file_str(&text) {
+            Ok(doc) => {
+                let title = file_title(p);
+                // 今のタブが手を付けていない無題なら、そこに開く
+                if self.path.is_none() && !self.dirty && self.doc.shapes.is_empty() {
+                    self.put_state(TabState { doc, path: Some(p.to_path_buf()), title, fit_all: true, zoom: 0.12, ..Default::default() });
+                } else {
+                    self.new_tab(doc, Some(p.to_path_buf()), title);
+                }
+            }
+            Err(e) => self.message = Some(format!("{}: {e}", p.display())),
+        }
+    }
+
+    fn any_dirty(&self) -> bool {
+        self.dirty || self.tabs.iter().enumerate().any(|(i, t)| i != self.active && t.dirty)
+    }
+
+    fn tab_bar(&mut self, ui: &mut egui::Ui) {
+        let mut switch = None;
+        let mut close = None;
+        egui::ScrollArea::horizontal().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                for i in 0..self.tabs.len() {
+                    let (t, dirty) = self.tab_title(i);
+                    let label = if dirty { format!("● {t}") } else { t.to_owned() };
+                    let hover = if i == self.active {
+                        self.path.as_ref().map(|p| p.display().to_string())
+                    } else {
+                        self.tabs[i].path.as_ref().map(|p| p.display().to_string())
+                    }
+                    .unwrap_or_else(|| "まだ保存していません".into());
+                    let r = ui.selectable_label(i == self.active, label).on_hover_text(hover);
+                    if r.clicked() {
+                        switch = Some(i);
+                    }
+                    if r.middle_clicked() {
+                        close = Some(i);
+                    }
+                    if ui.small_button("×").on_hover_text("閉じる  Ctrl+W").clicked() {
+                        close = Some(i);
+                    }
+                    ui.separator();
+                }
+                if ui.button("＋").on_hover_text("新規  Ctrl+N").clicked() {
+                    self.new_untitled();
+                }
+            });
+        });
+        if let Some(i) = switch {
+            self.switch_to(i);
+        }
+        if let Some(i) = close {
+            self.request_close(i);
+        }
+    }
+
+    fn dialogs(&mut self, ctx: &egui::Context) {
+        if let Some(i) = self.pending_close {
+            let name = self.tab_title(i).0.to_owned();
+            let mut choice = None;
+            egui::Modal::new(egui::Id::unique("close_tab")).show(ctx, |ui| {
+                ui.label(format!("「{name}」は保存されていません。保存しますか？"));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("保存する").clicked() {
+                        choice = Some(0);
+                    }
+                    if ui.button("保存しない").clicked() {
+                        choice = Some(1);
+                    }
+                    if ui.button("キャンセル").clicked() {
+                        choice = Some(2);
+                    }
+                });
+            });
+            match choice {
+                Some(0) => {
+                    self.switch_to(i);
+                    let i = self.active;
+                    if self.save(false) {
+                        self.close_tab(i);
+                    }
+                    self.pending_close = None;
+                }
+                Some(1) => {
+                    self.close_tab(i);
+                    self.pending_close = None;
+                }
+                Some(_) => self.pending_close = None,
+                None => {}
+            }
+        }
+        if self.confirm_quit {
+            let mut choice = None;
+            egui::Modal::new(egui::Id::unique("quit")).show(ctx, |ui| {
+                ui.label("保存していない図面があります。保存せずに終了しますか？");
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("保存せずに終了").clicked() {
+                        choice = Some(true);
+                    }
+                    if ui.button("キャンセル").clicked() {
+                        choice = Some(false);
+                    }
+                });
+            });
+            match choice {
+                Some(true) => {
+                    self.quit_now = true;
+                    self.confirm_quit = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Some(false) => self.confirm_quit = false,
+                None => {}
+            }
+        }
+        if let Some(msg) = self.message.clone() {
+            let mut ok = false;
+            egui::Modal::new(egui::Id::unique("msg")).show(ctx, |ui| {
+                ui.label(msg);
+                ui.add_space(8.0);
+                ok = ui.button("OK").clicked();
+            });
+            if ok {
+                self.message = None;
+            }
         }
     }
 
@@ -234,6 +572,7 @@ impl App {
             self.redo.clear();
             self.in_edit = true;
         }
+        self.dirty = true;
     }
 
     fn do_undo(&mut self) {
@@ -251,6 +590,7 @@ impl App {
     }
 
     fn after_history(&mut self) {
+        self.dirty = true;
         self.selected.retain(|&i| i < self.doc.shapes.len());
         self.start = None;
         self.moving_from = None;
@@ -297,8 +637,8 @@ impl App {
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
-        if ctx.egui_wants_keyboard_input() {
-            return; // 数値入力中はショートカットを効かせない
+        if ctx.egui_wants_keyboard_input() || self.pending_close.is_some() || self.confirm_quit || self.message.is_some() {
+            return; // 数値入力中や確認中はショートカットを効かせない
         }
         ctx.input(|i| {
             if i.key_pressed(egui::Key::X) {
@@ -338,6 +678,39 @@ impl App {
             }
             r
         });
+        let (new, open, save, save_as, close, next, prev) = ctx.input(|i| {
+            (
+                cmd_key(i, egui::Key::N, false),
+                cmd_key(i, egui::Key::O, false),
+                cmd_key(i, egui::Key::S, false),
+                cmd_key(i, egui::Key::S, true),
+                cmd_key(i, egui::Key::W, false),
+                cmd_key(i, egui::Key::Tab, false),
+                cmd_key(i, egui::Key::Tab, true),
+            )
+        });
+        if new {
+            self.new_untitled();
+        }
+        if open {
+            self.open_dialog();
+        }
+        if save {
+            self.save(false);
+        }
+        if save_as {
+            self.save(true);
+        }
+        if close {
+            self.request_close(self.active);
+        }
+        let n = self.tabs.len();
+        if next && n > 1 {
+            self.switch_to((self.active + 1) % n);
+        }
+        if prev && n > 1 {
+            self.switch_to((self.active + n - 1) % n);
+        }
         if undo {
             self.do_undo();
         }
@@ -376,17 +749,27 @@ impl App {
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("ファイル", |ui| {
-                if ui.button("新規").clicked() {
-                    self.checkpoint();
-                    self.doc = Doc::default();
-                    self.selected.clear();
+                if ui.add(egui::Button::new("新規").shortcut_text("Ctrl+N")).clicked() {
+                    self.new_untitled();
                 }
-                if ui.button("見本の図面に戻す").clicked() {
-                    self.checkpoint();
-                    self.doc = Doc::sample();
-                    self.selected.clear();
+                if ui.add(egui::Button::new("開く…").shortcut_text("Ctrl+O")).clicked() {
+                    self.open_dialog();
                 }
-                ui.label("保存・PDF出力は次の段階で作ります");
+                ui.separator();
+                if ui.add(egui::Button::new("閉じる").shortcut_text("Ctrl+W")).clicked() {
+                    self.request_close(self.active);
+                }
+                if ui.add(egui::Button::new("保存").shortcut_text("Ctrl+S")).clicked() {
+                    self.save(false);
+                }
+                if ui.add(egui::Button::new("別名で保存…").shortcut_text("Ctrl+Shift+S")).clicked() {
+                    self.save(true);
+                }
+                ui.separator();
+                if ui.button("見本の図面を開く").clicked() {
+                    self.new_tab(Doc::sample(), None, "見本".into());
+                }
+                ui.weak("PDF出力は次の段階で作ります");
             });
             ui.menu_button("編集", |ui| {
                 let ctx = ui.ctx().clone();
@@ -863,6 +1246,10 @@ impl App {
     }
 }
 
+fn file_title(p: &Path) -> String {
+    p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "図面".into())
+}
+
 /// Ctrl（Macは⌘）＋キー。押した瞬間の修飾キーで判定する
 fn cmd_key(i: &egui::InputState, key: egui::Key, shift: bool) -> bool {
     i.events.iter().any(|e| {
@@ -880,8 +1267,25 @@ impl eframe::App for App {
         }
         self.handle_keys(&ctx);
 
+        // ファイルをウインドウに落とすと開く
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
+        for p in dropped {
+            self.open_path(&p);
+        }
+        // 未保存のまま終了しようとしたら確認
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quit_now && self.any_dirty() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.confirm_quit = true;
+        }
+        let want = format!("{}{} - PowerKnot", if self.dirty { "● " } else { "" }, self.title);
+        if want != self.shown_title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(want.clone()));
+            self.shown_title = want;
+        }
+
         egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
         egui::Panel::top("viewbar").show(ui, |ui| self.view_bar(ui));
+        egui::Panel::top("tabs").show(ui, |ui| self.tab_bar(ui));
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
         egui::Panel::left("tools").exact_size(140.0).show(ui, |ui| self.tool_palette(ui));
         egui::Panel::right("palettes").exact_size(300.0).show(ui, |ui| {
@@ -891,5 +1295,6 @@ impl eframe::App for App {
             self.attr_palette(ui);
         });
         egui::CentralPanel::no_frame().show(ui, |ui| self.canvas(ui));
+        self.dialogs(&ctx);
     }
 }
