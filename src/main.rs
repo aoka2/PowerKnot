@@ -1,7 +1,9 @@
-// 製図ソフト 試作1: 線と四角を描く、スナップ、拡大と移動、情報パレット
+// PowerKnot 試作2: 線と四角を描く、スナップ、拡大と移動、情報パレット
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod model;
+
+const CLIP_MARK: &str = "PowerKnot図形:";
 
 use eframe::egui;
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
@@ -10,7 +12,7 @@ use model::*;
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("PowerKnot（試作1）")
+            .with_title("PowerKnot（試作2）")
             .with_inner_size([1400.0, 860.0]),
         ..Default::default()
     };
@@ -94,6 +96,14 @@ struct App {
     last_snap: Option<SnapKind>,
     cursor_mm: Option<P>,
     fit_all: bool,
+    // 元に戻す・やり直し
+    undo: Vec<Doc>,
+    redo: Vec<Doc>,
+    in_edit: bool,
+    clipboard: Vec<Shape>,
+    // Shift で描く角度の刻み
+    angle_step: f64,
+    move_origin: Option<P>,
 }
 
 impl App {
@@ -119,6 +129,12 @@ impl App {
             last_snap: None,
             cursor_mm: None,
             fit_all: true,
+            undo: vec![],
+            redo: vec![],
+            in_edit: false,
+            clipboard: vec![],
+            angle_step: 45.0,
+            move_origin: None,
         }
     }
 
@@ -187,12 +203,17 @@ impl App {
             Tool::Rect => Geom::Rect { a, b },
             Tool::Select => return,
         };
+        self.checkpoint();
         self.doc.shapes.push(Shape { geom, weight: self.new_weight });
         self.selected = vec![self.doc.shapes.len() - 1];
         self.start = None;
     }
 
     fn delete_selected(&mut self) {
+        if self.selected.is_empty() {
+            return;
+        }
+        self.checkpoint();
         let mut sel = self.selected.clone();
         sel.sort_unstable();
         for i in sel.into_iter().rev() {
@@ -201,6 +222,78 @@ impl App {
             }
         }
         self.selected.clear();
+    }
+
+    /// 図形を変える直前に呼ぶ。1回の操作（ドラッグや数値の入力）は1つの「元に戻す」にまとめる
+    fn checkpoint(&mut self) {
+        if !self.in_edit {
+            self.undo.push(self.doc.clone());
+            if self.undo.len() > 200 {
+                self.undo.remove(0);
+            }
+            self.redo.clear();
+            self.in_edit = true;
+        }
+    }
+
+    fn do_undo(&mut self) {
+        if let Some(prev) = self.undo.pop() {
+            self.redo.push(std::mem::replace(&mut self.doc, prev));
+            self.after_history();
+        }
+    }
+
+    fn do_redo(&mut self) {
+        if let Some(next) = self.redo.pop() {
+            self.undo.push(std::mem::replace(&mut self.doc, next));
+            self.after_history();
+        }
+    }
+
+    fn after_history(&mut self) {
+        self.selected.retain(|&i| i < self.doc.shapes.len());
+        self.start = None;
+        self.moving_from = None;
+        self.in_edit = false;
+    }
+
+    fn copy(&mut self, ctx: &egui::Context) {
+        if self.selected.is_empty() {
+            return;
+        }
+        self.clipboard = self.selected.iter().map(|&i| self.doc.shapes[i].clone()).collect();
+        // 貼り付けの合図を受け取るため、OSのクリップボードにも目印を入れておく
+        ctx.copy_text(format!("{CLIP_MARK}{}個", self.clipboard.len()));
+    }
+
+    fn cut(&mut self, ctx: &egui::Context) {
+        self.copy(ctx);
+        self.delete_selected();
+    }
+
+    /// 同じ位置に貼り付ける（Vectorworks と同じ）。offset は複製用
+    fn paste(&mut self, offset: f64) {
+        if self.clipboard.is_empty() {
+            return;
+        }
+        self.checkpoint();
+        let first = self.doc.shapes.len();
+        for s in self.clipboard.clone() {
+            let mut s = s;
+            s.translate(offset, -offset);
+            self.doc.shapes.push(s);
+        }
+        self.selected = (first..self.doc.shapes.len()).collect();
+    }
+
+    fn duplicate(&mut self) {
+        if self.selected.is_empty() {
+            return;
+        }
+        let keep = std::mem::take(&mut self.clipboard);
+        self.clipboard = self.selected.iter().map(|&i| self.doc.shapes[i].clone()).collect();
+        self.paste(10.0 / self.zoom); // 画面上で10pxずらす
+        self.clipboard = keep;
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
@@ -223,9 +316,46 @@ impl App {
             (
                 i.key_pressed(egui::Key::Escape),
                 i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace),
-                i.modifiers.command && i.key_pressed(egui::Key::A),
+                cmd_key(i, egui::Key::A, false),
             )
         });
+        let (undo, redo, dup) = ctx.input(|i| {
+            (
+                cmd_key(i, egui::Key::Z, false),
+                cmd_key(i, egui::Key::Y, false) || cmd_key(i, egui::Key::Z, true),
+                cmd_key(i, egui::Key::D, false),
+            )
+        });
+        let (copy, cut, paste) = ctx.input(|i| {
+            let mut r = (false, false, false);
+            for e in &i.events {
+                match e {
+                    egui::Event::Copy => r.0 = true,
+                    egui::Event::Cut => r.1 = true,
+                    egui::Event::Paste(t) if t.starts_with(CLIP_MARK) => r.2 = true,
+                    _ => {}
+                }
+            }
+            r
+        });
+        if undo {
+            self.do_undo();
+        }
+        if redo {
+            self.do_redo();
+        }
+        if copy {
+            self.copy(ctx);
+        }
+        if cut {
+            self.cut(ctx);
+        }
+        if paste {
+            self.paste(0.0);
+        }
+        if dup {
+            self.duplicate();
+        }
         if esc {
             if self.start.is_some() {
                 self.start = None;
@@ -247,16 +377,39 @@ impl App {
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("ファイル", |ui| {
                 if ui.button("新規").clicked() {
+                    self.checkpoint();
                     self.doc = Doc::default();
                     self.selected.clear();
                 }
                 if ui.button("見本の図面に戻す").clicked() {
+                    self.checkpoint();
                     self.doc = Doc::sample();
                     self.selected.clear();
                 }
                 ui.label("保存・PDF出力は次の段階で作ります");
             });
             ui.menu_button("編集", |ui| {
+                let ctx = ui.ctx().clone();
+                if ui.add_enabled(!self.undo.is_empty(), egui::Button::new("元に戻す").shortcut_text("Ctrl+Z")).clicked() {
+                    self.do_undo();
+                }
+                if ui.add_enabled(!self.redo.is_empty(), egui::Button::new("やり直し").shortcut_text("Ctrl+Y")).clicked() {
+                    self.do_redo();
+                }
+                ui.separator();
+                if ui.add(egui::Button::new("カット").shortcut_text("Ctrl+X")).clicked() {
+                    self.cut(&ctx);
+                }
+                if ui.add(egui::Button::new("コピー").shortcut_text("Ctrl+C")).clicked() {
+                    self.copy(&ctx);
+                }
+                if ui.add(egui::Button::new("ペースト").shortcut_text("Ctrl+V")).clicked() {
+                    self.paste(0.0);
+                }
+                if ui.add(egui::Button::new("複製").shortcut_text("Ctrl+D")).clicked() {
+                    self.duplicate();
+                }
+                ui.separator();
                 if ui.button("すべて選択  Ctrl+A").clicked() {
                     self.selected = (0..self.doc.shapes.len()).collect();
                 }
@@ -390,6 +543,7 @@ impl App {
         ui.add_enabled(false, egui::Label::new("回転  0°（次の段階）"));
 
         if size_changed || pos_changed {
+            self.checkpoint();
             let sel = self.selected.clone();
             if together {
                 let sx = if bb.w() > 1e-9 { w / bb.w() } else { 1.0 };
@@ -441,6 +595,7 @@ impl App {
             if self.selected.is_empty() {
                 self.new_weight = cur;
             } else {
+                self.checkpoint();
                 for &i in &self.selected {
                     self.doc.shapes[i].weight = cur;
                 }
@@ -456,6 +611,9 @@ impl App {
             ui.toggle_value(&mut self.snap_mid, "中点");
             ui.toggle_value(&mut self.snap_grid, "グリッド");
             ui.add(egui::DragValue::new(&mut self.grid_mm).range(1.0..=100000.0).speed(5.0).prefix("間隔 ").suffix(" mm"));
+            ui.separator();
+            ui.label("Shiftの角度");
+            ui.add(egui::DragValue::new(&mut self.angle_step).range(1.0..=90.0).speed(1.0).suffix("°"));
             ui.separator();
             ui.label("吸い付く距離");
             ui.add(egui::Slider::new(&mut self.snap_px, 2.0..=40.0).suffix(" px"));
@@ -528,7 +686,21 @@ impl App {
 
         // カーソルとスナップ
         let hover = resp.hover_pos();
-        let snap = hover.map(|h| self.snap(rect, h));
+        let shift = ui.input(|i| i.modifiers.shift);
+        let mut snap = hover.map(|h| self.snap(rect, h));
+        // Shift: 線は垂直・水平・斜め（角度の刻み）、四角形は正方形
+        let mut constrained = false;
+        if let (Some(sn), Some(a), true) = (snap.as_mut(), self.start, shift) {
+            sn.p = match self.tool {
+                Tool::Rect => constrain_square(a, sn.p),
+                _ => constrain_angle(a, sn.p, self.angle_step),
+            };
+            constrained = true;
+        }
+        if let (Some(sn), Some(o), true) = (snap.as_mut(), self.move_origin, shift) {
+            sn.p = constrain_angle(o, sn.p, 90.0);
+            constrained = true;
+        }
         self.last_snap = snap.as_ref().and_then(|s| s.kind);
         self.cursor_mm = snap.as_ref().map(|s| s.p);
 
@@ -564,7 +736,6 @@ impl App {
                     Tool::Select => {
                         if pressed {
                             let raw = self.to_world(rect, h);
-                            let shift = ui.input(|i| i.modifiers.shift);
                             match self.doc.hit(raw, 6.0 / self.zoom) {
                                 Some(i) => {
                                     if shift {
@@ -578,6 +749,7 @@ impl App {
                                     }
                                     if self.selected.contains(&i) {
                                         self.moving_from = Some(sn.p);
+                                        self.move_origin = Some(sn.p);
                                     }
                                 }
                                 None => {
@@ -595,6 +767,7 @@ impl App {
                 if ui.input(|i| i.pointer.primary_down()) {
                     let (dx, dy) = (sn.p.x - from.x, sn.p.y - from.y);
                     if dx != 0.0 || dy != 0.0 {
+                        self.checkpoint();
                         for &i in &self.selected {
                             self.doc.shapes[i].translate(dx, dy);
                         }
@@ -629,23 +802,36 @@ impl App {
                 painter.circle_stroke(sp, 7.0, Stroke::new(2.0, green));
                 painter.text(sp + Vec2::new(10.0, -10.0), Align2::LEFT_BOTTOM, k.label(), FontId::proportional(12.0), green);
             }
-            // 十字カーソル
-            let cross = Color32::from_rgba_unmultiplied(100, 116, 139, 160);
-            painter.line_segment([Pos2::new(rect.left(), h.y), Pos2::new(rect.right(), h.y)], Stroke::new(0.5, cross));
-            painter.line_segment([Pos2::new(h.x, rect.top()), Pos2::new(h.x, rect.bottom())], Stroke::new(0.5, cross));
+            if constrained {
+                painter.text(h + Vec2::new(16.0, 34.0), Align2::LEFT_TOP, "Shift 固定", FontId::proportional(12.0), Color32::from_rgb(29, 78, 216));
+            }
+            // 十字カーソル: 白の縁取りの上に濃い線を重ね、白でも図形の上でも見えるようにする
+            let cp = if self.start.is_some() || self.moving_from.is_some() { self.to_screen(rect, sn.p) } else { h };
+            let halo = Stroke::new(3.0, Color32::from_rgba_unmultiplied(255, 255, 255, 220));
+            let ink = Stroke::new(1.0, Color32::from_rgb(15, 23, 42));
+            let arm = 18.0;
+            for st in [halo, ink] {
+                painter.line_segment([Pos2::new(rect.left(), cp.y), Pos2::new(rect.right(), cp.y)], Stroke::new(st.width * 0.5, st.color.gamma_multiply(0.5)));
+                painter.line_segment([Pos2::new(cp.x, rect.top()), Pos2::new(cp.x, rect.bottom())], Stroke::new(st.width * 0.5, st.color.gamma_multiply(0.5)));
+                painter.line_segment([cp - Vec2::new(arm, 0.0), cp + Vec2::new(arm, 0.0)], st);
+                painter.line_segment([cp - Vec2::new(0.0, arm), cp + Vec2::new(0.0, arm)], st);
+                painter.rect_stroke(Rect::from_center_size(cp, Vec2::splat(7.0)), 0.0, st, egui::StrokeKind::Middle);
+            }
         }
         if released || !ui.input(|i| i.pointer.primary_down()) {
             self.moving_from = None;
+            self.move_origin = None;
         }
 
         let hint = match (self.tool, self.start.is_some()) {
-            (Tool::Select, _) => "クリックで選択（Shiftで追加）、ドラッグで移動。Deleteで削除",
+            (Tool::Select, _) => "クリックで選択（Shiftで追加）、ドラッグで移動（Shiftで縦横に固定）。Deleteで削除",
             (_, false) => "クリックで始点。ホイールで拡大縮小、中ボタンかスペース＋ドラッグで移動",
-            (_, true) => "クリックで終点。Escで取り消し",
+            (_, true) => "クリックで終点。Shiftで垂直・水平・斜め（四角形は正方形）。Escで取り消し",
         };
         painter.text(rect.left_top() + Vec2::new(10.0, 8.0), Align2::LEFT_TOP, hint, FontId::proportional(13.0), Color32::from_rgb(71, 85, 105));
         if hover.is_some() {
-            ui.ctx().set_cursor_icon(if pan_mode { egui::CursorIcon::Grab } else { egui::CursorIcon::Crosshair });
+            // OSのカーソルは隠し、上で描いた十字カーソルだけを見せる
+            ui.ctx().set_cursor_icon(if pan_mode { egui::CursorIcon::Grab } else { egui::CursorIcon::None });
         }
     }
 
@@ -677,9 +863,21 @@ impl App {
     }
 }
 
+/// Ctrl（Macは⌘）＋キー。押した瞬間の修飾キーで判定する
+fn cmd_key(i: &egui::InputState, key: egui::Key, shift: bool) -> bool {
+    i.events.iter().any(|e| {
+        matches!(e, egui::Event::Key { key: k, pressed: true, modifiers, .. }
+            if *k == key && modifiers.command && modifiers.shift == shift)
+    })
+}
+
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // マウスを離し、数値入力も終わったら、次の変更は新しい「元に戻す」にする
+        if !ctx.input(|i| i.pointer.any_down()) && !ctx.egui_wants_keyboard_input() {
+            self.in_edit = false;
+        }
         self.handle_keys(&ctx);
 
         egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));

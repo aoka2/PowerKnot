@@ -170,6 +170,28 @@ impl SnapKind {
     }
 }
 
+/// 始点 a から見た p の向きを step 度ごとに丸める（Shift で垂直・水平に描く）
+pub fn constrain_angle(a: P, p: P, step_deg: f64) -> P {
+    let (dx, dy) = (p.x - a.x, p.y - a.y);
+    let len = (dx * dx + dy * dy).sqrt();
+    if len < 1e-9 || step_deg <= 0.0 {
+        return p;
+    }
+    let step = step_deg.to_radians();
+    let ang = (dy.atan2(dx) / step).round() * step;
+    // 丸めた向きの線上へ、カーソルを真っすぐ下ろした位置
+    let (ux, uy) = (ang.cos(), ang.sin());
+    let t = dx * ux + dy * uy;
+    P::new(a.x + ux * t, a.y + uy * t)
+}
+
+/// 四角形を正方形にする（Shift）
+pub fn constrain_square(a: P, p: P) -> P {
+    let (dx, dy) = (p.x - a.x, p.y - a.y);
+    let m = dx.abs().max(dy.abs());
+    P::new(a.x + m * dx.signum(), a.y + m * dy.signum())
+}
+
 /// 点と線分の距離
 pub fn dist_to_segment(p: P, a: P, b: P) -> f64 {
     let (dx, dy) = (b.x - a.x, b.y - a.y);
@@ -181,7 +203,7 @@ pub fn dist_to_segment(p: P, a: P, b: P) -> f64 {
     p.dist(P::new(a.x + t * dx, a.y + t * dy))
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Doc {
     pub shapes: Vec<Shape>,
 }
@@ -232,6 +254,17 @@ mod tests {
     fn rect_has_8_snap_points() {
         let s = Shape { geom: Geom::Rect { a: P::new(0.0, 0.0), b: P::new(10.0, 10.0) }, weight: 0.25 };
         assert_eq!(s.snap_points().len(), 8);
+    }
+
+    #[test]
+    fn shift_makes_vertical() {
+        let a = P::new(0.0, 0.0);
+        let q = constrain_angle(a, P::new(3.0, 100.0), 45.0);
+        assert!(q.x.abs() < 1e-9 && (q.y - 100.0).abs() < 1e-6);
+        let q = constrain_angle(a, P::new(100.0, -4.0), 45.0);
+        assert!(q.y.abs() < 1e-9);
+        let q = constrain_square(a, P::new(30.0, -10.0));
+        assert_eq!((q.x, q.y), (30.0, -30.0));
     }
 
     #[test]
