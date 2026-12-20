@@ -33,6 +33,12 @@ pub struct Shape {
     pub geom: Geom,
     /// 線の太さ（mm、印刷時の太さ）
     pub weight: f64,
+    /// 置いてあるデザインレイヤの番号（Layer::id）
+    #[serde(default)]
+    pub layer: u32,
+    /// クラスの番号（Class::id）。0 は「一般」
+    #[serde(default)]
+    pub class: u32,
 }
 
 impl Shape {
@@ -227,9 +233,71 @@ pub fn dist_to_segment(p: P, a: P, b: P) -> f64 {
     p.dist(P::new(a.x + t * dx, a.y + t * dy))
 }
 
-#[derive(Default, Clone, Serialize, Deserialize)]
+/// 表示のしかた（レイヤ・クラス共通）
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Vis {
+    #[default]
+    Show,
+    Gray,
+    Hide,
+}
+
+impl Vis {
+    pub fn next(self) -> Vis {
+        match self {
+            Vis::Show => Vis::Gray,
+            Vis::Gray => Vis::Hide,
+            Vis::Hide => Vis::Show,
+        }
+    }
+    /// 2つを重ねたときの見え方（隠す方・薄い方が勝つ）
+    pub fn combine(self, o: Vis) -> Vis {
+        use Vis::*;
+        match (self, o) {
+            (Hide, _) | (_, Hide) => Hide,
+            (Gray, _) | (_, Gray) => Gray,
+            _ => Show,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Layer {
+    pub id: u32,
+    pub name: String,
+    #[serde(default)]
+    pub vis: Vis,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Class {
+    pub id: u32,
+    pub name: String,
+    #[serde(default)]
+    pub vis: Vis,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Doc {
     pub shapes: Vec<Shape>,
+    /// 下から上への重なり順
+    pub layers: Vec<Layer>,
+    pub classes: Vec<Class>,
+    pub active_layer: u32,
+    pub active_class: u32,
+}
+
+impl Default for Doc {
+    fn default() -> Self {
+        Doc {
+            shapes: vec![],
+            layers: vec![Layer { id: 0, name: "デザインレイヤ-1".into(), vis: Vis::Show }],
+            classes: vec![Class { id: 0, name: "一般".into(), vis: Vis::Show }],
+            active_layer: 0,
+            active_class: 0,
+        }
+    }
 }
 
 /// 保存ファイル（.pkn）の中身。中身は読みやすい JSON
@@ -245,7 +313,7 @@ pub const FILE_EXT: &str = "pkn";
 
 impl Doc {
     pub fn to_file_string(&self) -> String {
-        let f = FileV1 { format: "PowerKnot".into(), version: 1, doc: self.clone() };
+        let f = FileV1 { format: "PowerKnot".into(), version: 2, doc: self.clone() };
         serde_json::to_string_pretty(&f).expect("serialize")
     }
 
@@ -254,21 +322,104 @@ impl Doc {
         if f.format != "PowerKnot" {
             return Err("PowerKnot のファイルではありません".into());
         }
-        if f.version > 1 {
+        if f.version > 2 {
             return Err(format!("新しい版（{}）のファイルです。アプリを更新してください", f.version));
         }
-        Ok(f.doc)
+        let mut d = f.doc;
+        d.normalize();
+        Ok(d)
     }
 
     pub fn sample() -> Self {
-        let w = 0.35;
-        let s = |g| Shape { geom: g, weight: w };
+        let s = |g, weight, layer, class| Shape { geom: g, weight, layer, class };
         Doc {
             shapes: vec![
-                s(Geom::Rect { a: P::new(0.0, 0.0), b: P::new(7280.0, 4550.0) }),
-                s(Geom::Line { a: P::new(3640.0, 0.0), b: P::new(3640.0, 2730.0) }),
+                s(Geom::Rect { a: P::new(-2000.0, -2000.0), b: P::new(9280.0, 6550.0) }, 0.18, 1, 0),
+                s(Geom::Rect { a: P::new(0.0, 0.0), b: P::new(7280.0, 4550.0) }, 0.35, 0, 1),
+                s(Geom::Line { a: P::new(3640.0, 0.0), b: P::new(3640.0, 2730.0) }, 0.35, 0, 1),
+                s(Geom::Rect { a: P::new(600.0, 600.0), b: P::new(1600.0, 2600.0) }, 0.18, 0, 2),
             ],
+            layers: vec![
+                Layer { id: 1, name: "敷地".into(), vis: Vis::Gray },
+                Layer { id: 0, name: "1F 平面".into(), vis: Vis::Show },
+            ],
+            classes: vec![
+                Class { id: 0, name: "一般".into(), vis: Vis::Show },
+                Class { id: 1, name: "壁".into(), vis: Vis::Show },
+                Class { id: 2, name: "家具".into(), vis: Vis::Show },
+            ],
+            active_layer: 0,
+            active_class: 1,
         }
+    }
+
+    /// 読み込んだデータの食い違いを直す（古いファイルや手で書き換えたファイル向け）
+    pub fn normalize(&mut self) {
+        if self.layers.is_empty() {
+            self.layers.push(Layer { id: 0, name: "デザインレイヤ-1".into(), vis: Vis::Show });
+        }
+        if !self.classes.iter().any(|c| c.id == 0) {
+            self.classes.insert(0, Class { id: 0, name: "一般".into(), vis: Vis::Show });
+        }
+        let first = self.layers[0].id;
+        let layer_ids: Vec<u32> = self.layers.iter().map(|l| l.id).collect();
+        let class_ids: Vec<u32> = self.classes.iter().map(|c| c.id).collect();
+        for s in &mut self.shapes {
+            if !layer_ids.contains(&s.layer) {
+                s.layer = first;
+            }
+            if !class_ids.contains(&s.class) {
+                s.class = 0;
+            }
+        }
+        if !layer_ids.contains(&self.active_layer) {
+            self.active_layer = self.layers.last().unwrap().id;
+        }
+        if !class_ids.contains(&self.active_class) {
+            self.active_class = 0;
+        }
+    }
+
+    pub fn layer(&self, id: u32) -> Option<&Layer> {
+        self.layers.iter().find(|l| l.id == id)
+    }
+    pub fn class(&self, id: u32) -> Option<&Class> {
+        self.classes.iter().find(|c| c.id == id)
+    }
+    pub fn layer_name(&self, id: u32) -> &str {
+        self.layer(id).map_or("?", |l| &l.name)
+    }
+    pub fn class_name(&self, id: u32) -> &str {
+        self.class(id).map_or("?", |c| &c.name)
+    }
+    pub fn new_layer_id(&self) -> u32 {
+        self.layers.iter().map(|l| l.id).max().map_or(0, |m| m + 1)
+    }
+    pub fn new_class_id(&self) -> u32 {
+        self.classes.iter().map(|c| c.id).max().map_or(0, |m| m + 1)
+    }
+
+    /// 図形の見え方。作業中のレイヤ以外もレイヤの設定どおりに見せる
+    pub fn vis_of(&self, s: &Shape) -> Vis {
+        let lv = self.layer(s.layer).map_or(Vis::Show, |l| l.vis);
+        let lv = if s.layer == self.active_layer { Vis::Show } else { lv };
+        let cv = self.class(s.class).map_or(Vis::Show, |c| c.vis);
+        lv.combine(cv)
+    }
+
+    /// 選んだり動かしたりできるか（作業中のレイヤにあって、クラスが「表示」）
+    pub fn editable(&self, i: usize) -> bool {
+        let s = &self.shapes[i];
+        s.layer == self.active_layer && self.vis_of(s) == Vis::Show
+    }
+
+    /// レイヤの重なり順（下から）に並べた図形の番号
+    pub fn draw_order(&self) -> Vec<usize> {
+        let mut v = Vec::with_capacity(self.shapes.len());
+        for l in &self.layers {
+            v.extend(self.shapes.iter().enumerate().filter(|(_, s)| s.layer == l.id).map(|(i, _)| i));
+        }
+        v
     }
 
     /// 範囲選択。touching=false なら四角の中に全部入っている図形、true なら触れている図形も
@@ -276,7 +427,10 @@ impl Doc {
         self.shapes
             .iter()
             .enumerate()
-            .filter(|(_, s)| {
+            .filter(|&(i, s)| {
+                if !self.editable(i) {
+                    return false;
+                }
                 let segs = s.segments();
                 if touching {
                     segs.iter().any(|&(a, b)| bb.touches_segment(a, b))
@@ -292,6 +446,9 @@ impl Doc {
     pub fn hit(&self, p: P, tol: f64) -> Option<usize> {
         let mut best: Option<(usize, f64)> = None;
         for (i, s) in self.shapes.iter().enumerate() {
+            if !self.editable(i) {
+                continue;
+            }
             for (a, b) in s.segments() {
                 let d = dist_to_segment(p, a, b);
                 if d <= tol && best.map_or(true, |(_, bd)| d < bd) {
@@ -309,7 +466,7 @@ mod tests {
 
     #[test]
     fn resize_keeps_reference_point() {
-        let mut s = Shape { geom: Geom::Rect { a: P::new(0.0, 0.0), b: P::new(100.0, 50.0) }, weight: 0.25 };
+        let mut s = Shape { geom: Geom::Rect { a: P::new(0.0, 0.0), b: P::new(100.0, 50.0) }, weight: 0.25, layer: 0, class: 0 };
         let r = RefPoint { row: 0, col: 2 }; // 右上
         let before = s.bbox().ref_point(r);
         s.resize(200.0, 80.0, r);
@@ -320,7 +477,7 @@ mod tests {
 
     #[test]
     fn rect_has_8_snap_points() {
-        let s = Shape { geom: Geom::Rect { a: P::new(0.0, 0.0), b: P::new(10.0, 10.0) }, weight: 0.25 };
+        let s = Shape { geom: Geom::Rect { a: P::new(0.0, 0.0), b: P::new(10.0, 10.0) }, weight: 0.25, layer: 0, class: 0 };
         assert_eq!(s.snap_points().len(), 8);
     }
 
@@ -347,16 +504,42 @@ mod tests {
 
     #[test]
     fn box_select() {
-        let line = |ax, ay, bx, by| Shape { geom: Geom::Line { a: P::new(ax, ay), b: P::new(bx, by) }, weight: 0.25 };
-        let d = Doc { shapes: vec![line(1.0, 1.0, 2.0, 2.0), line(1.0, 1.0, 20.0, 1.0), line(-5.0, 5.0, 15.0, 5.0), line(30.0, 30.0, 40.0, 40.0)] };
+        let line = |ax, ay, bx, by| Shape { geom: Geom::Line { a: P::new(ax, ay), b: P::new(bx, by) }, weight: 0.25, layer: 0, class: 0 };
+        let d = Doc { shapes: vec![line(1.0, 1.0, 2.0, 2.0), line(1.0, 1.0, 20.0, 1.0), line(-5.0, 5.0, 15.0, 5.0), line(30.0, 30.0, 40.0, 40.0)], ..Default::default() };
         let bb = BBox::from_points(P::new(0.0, 0.0), P::new(10.0, 10.0));
         assert_eq!(d.in_box(bb, false), vec![0]);
         assert_eq!(d.in_box(bb, true), vec![0, 1, 2]);
     }
 
     #[test]
+    fn old_file_still_opens() {
+        // 版1（レイヤなし）のファイル
+        let v1 = r#"{"format":"PowerKnot","version":1,"shapes":[{"geom":{"type":"Line","a":{"x":0,"y":0},"b":{"x":1,"y":1}},"weight":0.25}]}"#;
+        let d = Doc::from_file_str(v1).unwrap();
+        assert_eq!(d.layers.len(), 1);
+        assert_eq!(d.shapes[0].layer, d.layers[0].id);
+        assert_eq!(d.shapes[0].class, 0);
+    }
+
+    #[test]
+    fn layers_and_classes_limit_editing() {
+        let mut d = Doc::sample();
+        // 敷地レイヤ(1)の図形は、作業中の 1F(0) からは触れない
+        assert!(!d.editable(0));
+        assert!(d.editable(1));
+        // 家具クラスを非表示にすると、家具は見えず選べない
+        d.classes[2].vis = Vis::Hide;
+        assert_eq!(d.vis_of(&d.shapes[3]), Vis::Hide);
+        assert!(!d.editable(3));
+        // 敷地を作業中にすれば、グレー設定でも作業中は普通に見える
+        d.active_layer = 1;
+        assert_eq!(d.vis_of(&d.shapes[0]), Vis::Show);
+        assert!(d.editable(0));
+    }
+
+    #[test]
     fn hit_line() {
-        let d = Doc { shapes: vec![Shape { geom: Geom::Line { a: P::new(0.0, 0.0), b: P::new(100.0, 0.0) }, weight: 0.25 }] };
+        let d = Doc { shapes: vec![Shape { geom: Geom::Line { a: P::new(0.0, 0.0), b: P::new(100.0, 0.0) }, weight: 0.25, layer: 0, class: 0 }], ..Default::default() };
         assert_eq!(d.hit(P::new(50.0, 3.0), 5.0), Some(0));
         assert_eq!(d.hit(P::new(50.0, 30.0), 5.0), None);
     }

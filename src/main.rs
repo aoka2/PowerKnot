@@ -2,12 +2,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod model;
+mod nav;
 
 const CLIP_MARK: &str = "PowerKnot図形:";
 
 use eframe::egui;
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 use model::*;
+use nav::*;
 use std::path::{Path, PathBuf};
 
 fn main() -> eframe::Result {
@@ -124,6 +126,10 @@ struct App {
     quit_now: bool,
     message: Option<String>,
     shown_title: String,
+    // レイヤ・クラス
+    nav_tab: NavTab,
+    name_dialog: Option<NameDialog>,
+    delete_layer: Option<DeleteLayer>,
 }
 
 /// 裏に回っているタブの中身
@@ -183,6 +189,9 @@ impl App {
             quit_now: false,
             message: None,
             shown_title: String::new(),
+            nav_tab: NavTab::default(),
+            name_dialog: None,
+            delete_layer: None,
         }
     }
 
@@ -521,6 +530,9 @@ impl App {
             if self.moving_from.is_some() && self.selected.contains(&i) {
                 continue; // 動かしている図形自身には吸い付かない
             }
+            if self.doc.vis_of(s) == Vis::Hide {
+                continue; // 見えない図形には吸い付かない
+            }
             for (p, k) in s.snap_points() {
                 if (k == SnapKind::End && self.snap_end) || (k == SnapKind::Mid && self.snap_mid) {
                     consider(p, k);
@@ -547,7 +559,7 @@ impl App {
             Tool::Select => return,
         };
         self.checkpoint();
-        self.doc.shapes.push(Shape { geom, weight: self.new_weight });
+        self.doc.shapes.push(Shape { geom, weight: self.new_weight, layer: self.doc.active_layer, class: self.doc.active_class });
         self.selected = vec![self.doc.shapes.len() - 1];
         self.start = None;
     }
@@ -596,7 +608,7 @@ impl App {
 
     fn after_history(&mut self) {
         self.dirty = true;
-        self.selected.retain(|&i| i < self.doc.shapes.len());
+        self.prune_selection();
         self.start = None;
         self.moving_from = None;
         self.in_edit = false;
@@ -626,6 +638,7 @@ impl App {
         for s in self.clipboard.clone() {
             let mut s = s;
             s.translate(offset, -offset);
+            s.layer = self.doc.active_layer; // 貼り付けは作業中のレイヤへ
             self.doc.shapes.push(s);
         }
         self.selected = (first..self.doc.shapes.len()).collect();
@@ -642,7 +655,13 @@ impl App {
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
-        if ctx.egui_wants_keyboard_input() || self.pending_close.is_some() || self.confirm_quit || self.message.is_some() {
+        if ctx.egui_wants_keyboard_input()
+            || self.pending_close.is_some()
+            || self.confirm_quit
+            || self.message.is_some()
+            || self.name_dialog.is_some()
+            || self.delete_layer.is_some()
+        {
             return; // 数値入力中や確認中はショートカットを効かせない
         }
         ctx.input(|i| {
@@ -745,7 +764,7 @@ impl App {
             self.delete_selected();
         }
         if all {
-            self.selected = (0..self.doc.shapes.len()).collect();
+            self.selected = (0..self.doc.shapes.len()).filter(|&i| self.doc.editable(i)).collect();
         }
     }
 
@@ -799,7 +818,7 @@ impl App {
                 }
                 ui.separator();
                 if ui.button("すべて選択  Ctrl+A").clicked() {
-                    self.selected = (0..self.doc.shapes.len()).collect();
+                    self.selected = (0..self.doc.shapes.len()).filter(|&i| self.doc.editable(i)).collect();
                 }
                 if ui.button("削除  Delete").clicked() {
                     self.delete_selected();
@@ -818,10 +837,7 @@ impl App {
 
     fn view_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.label("レイヤ");
-            ui.add_enabled(false, egui::Button::new("1F 平面"));
-            ui.label("クラス");
-            ui.add_enabled(false, egui::Button::new("一般"));
+            self.active_combos(ui);
             ui.separator();
             ui.label("縮尺  1:100");
             ui.label("単位  mm");
@@ -868,12 +884,11 @@ impl App {
                 ui.selectable_value(&mut self.edit_mode, EditMode::Each, "1つずつ");
             }
         });
-        ui.horizontal(|ui| {
-            ui.label("クラス");
-            ui.add_enabled(false, egui::Button::new("一般"));
-            ui.label("レイヤ");
-            ui.add_enabled(false, egui::Button::new("1F 平面"));
-        });
+        self.assign_combos(ui);
+        if self.selected.is_empty() {
+            return;
+        }
+        let first = &self.doc.shapes[self.selected[0]];
 
         // 表示する値: まとめて＝全体の外枠、1つずつ＝最初の図形
         let together = self.edit_mode == EditMode::Together || self.selected.len() == 1;
@@ -1057,9 +1072,20 @@ impl App {
         self.draw_grid(&painter, rect);
 
         // 図形を描く
-        for (i, s) in self.doc.shapes.iter().enumerate() {
+        for i in self.doc.draw_order() {
+            let s = &self.doc.shapes[i];
+            let vis = self.doc.vis_of(s);
+            if vis == Vis::Hide {
+                continue;
+            }
             let sel = self.selected.contains(&i);
-            let color = if sel { Color32::from_rgb(29, 78, 216) } else { Color32::from_rgb(15, 23, 42) };
+            let color = if sel {
+                Color32::from_rgb(29, 78, 216)
+            } else if vis == Vis::Gray {
+                Color32::from_rgb(176, 184, 196)
+            } else {
+                Color32::from_rgb(15, 23, 42)
+            };
             let px = ((s.weight * 4.0) as f32).max(1.0);
             for (a, b) in s.segments() {
                 painter.line_segment([self.to_screen(rect, a), self.to_screen(rect, b)], Stroke::new(px, color));
@@ -1171,6 +1197,8 @@ impl App {
                 let preview = Shape {
                     geom: if self.tool == Tool::Rect { Geom::Rect { a, b: sn.p } } else { Geom::Line { a, b: sn.p } },
                     weight: 0.25,
+                    layer: 0,
+                    class: 0,
                 };
                 for (p, q) in preview.segments() {
                     painter.line_segment([self.to_screen(rect, p), self.to_screen(rect, q)], stroke);
@@ -1329,12 +1357,18 @@ impl eframe::App for App {
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
         egui::Panel::left("tools").exact_size(140.0).show(ui, |ui| self.tool_palette(ui));
         egui::Panel::right("palettes").exact_size(300.0).show(ui, |ui| {
-            self.info_palette(ui);
-            ui.add_space(10.0);
-            ui.separator();
-            self.attr_palette(ui);
+            egui::ScrollArea::vertical().id_salt("palettes_scroll").show(ui, |ui| {
+                self.info_palette(ui);
+                ui.add_space(10.0);
+                ui.separator();
+                self.attr_palette(ui);
+                ui.add_space(10.0);
+                ui.separator();
+                self.nav_palette(ui);
+            });
         });
         egui::CentralPanel::no_frame().show(ui, |ui| self.canvas(ui));
         self.dialogs(&ctx);
+        self.nav_dialogs(&ctx);
     }
 }
