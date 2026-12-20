@@ -3,6 +3,7 @@
 
 mod model;
 mod nav;
+mod pdf;
 
 const CLIP_MARK: &str = "PowerKnot図形:";
 
@@ -36,16 +37,22 @@ fn main() -> eframe::Result {
 }
 
 /// 日本語を表示するため、PCに入っている日本語フォントを読み込む
+const FONT_CANDIDATES: [&str; 6] = [
+    r"C:\Windows\Fonts\meiryo.ttc",
+    r"C:\Windows\Fonts\YuGothM.ttc",
+    r"C:\Windows\Fonts\msgothic.ttc",
+    "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+];
+
+/// PCの日本語フォントのデータ
+fn jp_font_bytes() -> Option<Vec<u8>> {
+    FONT_CANDIDATES.iter().find_map(|p| std::fs::read(p).ok())
+}
+
 fn setup_fonts(ctx: &egui::Context) {
-    let candidates = [
-        r"C:\Windows\Fonts\meiryo.ttc",
-        r"C:\Windows\Fonts\YuGothM.ttc",
-        r"C:\Windows\Fonts\msgothic.ttc",
-        "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
-    ];
-    for path in candidates {
+    for path in FONT_CANDIDATES {
         if let Ok(bytes) = std::fs::read(path) {
             let mut fonts = egui::FontDefinitions::default();
             fonts
@@ -136,6 +143,7 @@ struct App {
     ref_point: RefPoint,
     edit_mode: EditMode,
     new_weight: f64,
+    new_style: Style,
     // 表示用
     last_snap: Option<SnapKind>,
     cursor_mm: Option<P>,
@@ -168,6 +176,15 @@ struct App {
     dim_mode: DimMode,
     text_pt: f64,
     text_edit: Option<TextEditor>,
+    // PDF
+    pdf_dialog: Option<PdfDialog>,
+    pdf_paper: pdf::Paper,
+    pdf_landscape: bool,
+}
+
+struct PdfDialog {
+    paper: pdf::Paper,
+    landscape: bool,
 }
 
 /// 裏に回っているタブの中身
@@ -210,6 +227,7 @@ impl App {
             ref_point: RefPoint::default(),
             edit_mode: EditMode::Together,
             new_weight: 0.25,
+            new_style: Style::default(),
             last_snap: None,
             cursor_mm: None,
             fit_all: true,
@@ -233,6 +251,9 @@ impl App {
             dim_mode: DimMode::Constrained,
             text_pt: 10.0,
             text_edit: None,
+            pdf_dialog: None,
+            pdf_paper: pdf::Paper::A3,
+            pdf_landscape: true,
             nav_tab: NavTab::default(),
             name_dialog: None,
             delete_layer: None,
@@ -673,7 +694,7 @@ impl App {
             None => Geom::Text { p: ed.at, text, h, angle: 0.0 },
         };
         self.checkpoint();
-        self.doc.shapes.push(Shape { geom, weight: self.new_weight.min(0.18), layer: self.doc.active_layer, class: self.doc.active_class });
+        self.doc.shapes.push(Shape { geom, weight: self.new_weight.min(0.18), layer: self.doc.active_layer, class: self.doc.active_class, style: self.new_style });
         self.selected = vec![self.doc.shapes.len() - 1];
         self.in_edit = false;
     }
@@ -720,7 +741,7 @@ impl App {
         let Some(geom) = self.make_geom(a, second, b) else { return };
         let weight = if self.tool == Tool::Dim { self.new_weight.min(0.13) } else { self.new_weight };
         self.checkpoint();
-        self.doc.shapes.push(Shape { geom, weight, layer: self.doc.active_layer, class: self.doc.active_class });
+        self.doc.shapes.push(Shape { geom, weight, layer: self.doc.active_layer, class: self.doc.active_class, style: self.new_style });
         self.selected = vec![self.doc.shapes.len() - 1];
     }
 
@@ -850,6 +871,7 @@ impl App {
     fn handle_keys(&mut self, ctx: &egui::Context) {
         if ctx.egui_wants_keyboard_input()
             || self.pending_close.is_some()
+            || self.pdf_dialog.is_some()
             || self.confirm_quit
             || self.message.is_some()
             || self.name_dialog.is_some()
@@ -1009,7 +1031,10 @@ impl App {
                 if ui.button("見本の図面を開く").clicked() {
                     self.new_tab(Doc::sample(), None, "見本".into());
                 }
-                ui.weak("PDF出力は次の段階で作ります");
+                ui.separator();
+                if ui.button("PDFで書き出す…").clicked() {
+                    self.pdf_dialog = Some(PdfDialog { paper: self.pdf_paper, landscape: self.pdf_landscape });
+                }
             });
             ui.menu_button("編集", |ui| {
                 let ctx = ui.ctx().clone();
@@ -1315,6 +1340,97 @@ impl App {
         }
     }
 
+    /// 線の色・線種・塗り。選んでいる図形があればそれを変え、なければ次に描く図形に使う
+    fn style_controls(&mut self, ui: &mut egui::Ui) {
+        const LINE_COLORS: [([u8; 3], &str); 7] = [
+            ([0, 0, 0], "黒"),
+            ([128, 128, 128], "灰"),
+            ([220, 38, 38], "赤"),
+            ([37, 99, 235], "青"),
+            ([22, 163, 74], "緑"),
+            ([234, 88, 12], "橙"),
+            ([146, 100, 60], "茶"),
+        ];
+        const FILL_COLORS: [([u8; 3], &str); 8] = [
+            ([210, 210, 210], "薄い灰"),
+            ([160, 160, 160], "灰"),
+            ([255, 255, 255], "白"),
+            ([191, 219, 254], "薄い青"),
+            ([187, 247, 208], "薄い緑"),
+            ([254, 240, 138], "薄い黄"),
+            ([254, 202, 202], "薄い赤"),
+            ([0, 0, 0], "黒"),
+        ];
+        let before = match self.selected.first() {
+            Some(&i) => self.doc.shapes[i].style,
+            None => self.new_style,
+        };
+        let mut st = before;
+        let swatches = |ui: &mut egui::Ui, cur: &mut [u8; 3], list: &[([u8; 3], &str)]| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                for (c, name) in list {
+                    let on = cur == c;
+                    let b = egui::Button::new("")
+                        .fill(Color32::from_rgb(c[0], c[1], c[2]))
+                        .stroke(if on { Stroke::new(2.5, Color32::from_rgb(29, 78, 216)) } else { Stroke::new(1.0, Color32::from_gray(150)) })
+                        .min_size(Vec2::splat(18.0));
+                    if ui.add(b).on_hover_text(*name).clicked() {
+                        *cur = *c;
+                    }
+                }
+            });
+        };
+        ui.horizontal(|ui| {
+            ui.label("線種");
+            egui::ComboBox::from_id_salt("dash").selected_text(st.dash.label()).show_ui(ui, |ui| {
+                for d in Dash::ALL {
+                    ui.selectable_value(&mut st.dash, d, d.label());
+                }
+            });
+        });
+        ui.label("線の色");
+        swatches(ui, &mut st.color, &LINE_COLORS);
+        ui.horizontal(|ui| {
+            ui.label("塗り");
+            egui::ComboBox::from_id_salt("fill").selected_text(st.fill.label()).show_ui(ui, |ui| {
+                for f in FillKind::ALL {
+                    ui.selectable_value(&mut st.fill, f, f.label());
+                }
+            });
+        });
+        if st.fill != FillKind::None {
+            ui.label(if st.fill == FillKind::Solid { "塗りの色" } else { "ハッチングの色" });
+            swatches(ui, &mut st.fill_color, &FILL_COLORS);
+        }
+        if self.selected.iter().any(|&i| self.doc.shapes[i].outline().is_none()) && st.fill != FillKind::None {
+            ui.weak("塗りは四角形・円・閉じた多角形だけに付きます");
+        }
+        if st != before {
+            if self.selected.is_empty() {
+                self.new_style = st;
+            } else {
+                // 変えた項目だけを、選んでいる図形すべてに当てる
+                self.checkpoint();
+                for &i in &self.selected.clone() {
+                    let s = &mut self.doc.shapes[i].style;
+                    if st.color != before.color {
+                        s.color = st.color;
+                    }
+                    if st.dash != before.dash {
+                        s.dash = st.dash;
+                    }
+                    if st.fill != before.fill {
+                        s.fill = st.fill;
+                    }
+                    if st.fill_color != before.fill_color {
+                        s.fill_color = st.fill_color;
+                    }
+                }
+            }
+        }
+    }
+
     fn attr_palette(&mut self, ui: &mut egui::Ui) {
         ui.strong("属性パレット");
         ui.add_space(4.0);
@@ -1380,7 +1496,7 @@ impl App {
                 }
             }
         }
-        ui.weak("線種・塗りは次の段階で追加します");
+        self.style_controls(ui);
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
@@ -1456,12 +1572,14 @@ impl App {
                 continue;
             }
             let sel = self.selected.contains(&i);
+            self.paint_fill(&painter, rect, s, vis == Vis::Gray);
+            let [r, g, b] = s.style.color;
             let color = if sel {
                 Color32::from_rgb(29, 78, 216)
             } else if vis == Vis::Gray {
                 Color32::from_rgb(176, 184, 196)
             } else {
-                Color32::from_rgb(15, 23, 42)
+                Color32::from_rgb(r, g, b)
             };
             let px = ((s.weight * 4.0) as f32).max(1.0);
             self.paint_shape(&painter, rect, s, Stroke::new(px, color));
@@ -1632,13 +1750,13 @@ impl App {
                     }
                     (Tool::Dim, Some(b)) => {
                         let d = dim_parts(a, b, sn.p, self.dim_dir(a, b, sn.p), self.text_h());
-                        let preview = Shape { geom: Geom::Dim { a, b, p: sn.p, dir: self.dim_dir(a, b, sn.p), h: self.text_h() }, weight: 0.13, layer: 0, class: 0 };
+                        let preview = Shape { geom: Geom::Dim { a, b, p: sn.p, dir: self.dim_dir(a, b, sn.p), h: self.text_h() }, weight: 0.13, layer: 0, class: 0, style: Style::default() };
                         self.paint_shape(&painter, rect, &preview, stroke);
                         format!("寸法 {}", dim_label(d.value))
                     }
                     (Tool::Leader, _) => {
                         if let Some(geom) = self.make_geom(a, None, sn.p) {
-                            self.paint_shape(&painter, rect, &Shape { geom, weight: 0.13, layer: 0, class: 0 }, stroke);
+                            self.paint_shape(&painter, rect, &Shape { geom, weight: 0.13, layer: 0, class: 0, style: Style::default() }, stroke);
                         }
                         "文字を置く所をクリック".to_owned()
                     }
@@ -1648,7 +1766,7 @@ impl App {
                     }
                     _ => {
                         if let Some(geom) = self.make_geom(a, self.second, sn.p) {
-                            let preview = Shape { geom, weight: 0.25, layer: 0, class: 0 };
+                            let preview = Shape { geom, weight: 0.25, layer: 0, class: 0, style: Style::default() };
                             self.paint_shape(&painter, rect, &preview, stroke);
                         }
                         match self.tool {
@@ -1783,17 +1901,22 @@ impl App {
                 self.paint_arrow(painter, rect, *a, *b, *h, stroke.color);
                 self.paint_text(painter, rect, tl, text, *h, 0.0, stroke.color, false);
             }
-            Geom::Circle { c, r } => {
-                painter.circle_stroke(self.to_screen(rect, *c), (*r * self.zoom) as f32, stroke);
-            }
-            Geom::Arc { c, r, start, sweep } => {
-                let n = ((r * self.zoom * sweep / 4.0) as usize).clamp(8, 1440);
-                let pts: Vec<Pos2> = arc_points(*c, *r, *start, *sweep, n).into_iter().map(|p| self.to_screen(rect, p)).collect();
-                painter.add(egui::Shape::line(pts, stroke));
-            }
             _ => {
-                for (a, b) in s.segments() {
-                    painter.line_segment([self.to_screen(rect, a), self.to_screen(rect, b)], stroke);
+                // 線種のパターン（紙の上の mm）を図面の mm に直す。画面で細かすぎるときは実線で描く
+                let pat: Vec<f64> = s.style.dash.pattern().iter().map(|v| v * self.doc.scale).collect();
+                let dashed = !pat.is_empty() && pat.iter().sum::<f64>() * self.zoom >= 4.0;
+                if !dashed {
+                    if let Geom::Circle { c, r } = &s.geom {
+                        painter.circle_stroke(self.to_screen(rect, *c), (*r * self.zoom) as f32, stroke);
+                        return;
+                    }
+                }
+                for line in self.screen_polylines(s) {
+                    let pieces = if dashed { dash_polyline(&line, &pat) } else { vec![line] };
+                    for piece in pieces {
+                        let pts: Vec<Pos2> = piece.into_iter().map(|p| self.to_screen(rect, p)).collect();
+                        painter.add(egui::Shape::line(pts, stroke));
+                    }
                 }
             }
         }
@@ -1850,7 +1973,7 @@ impl App {
             });
         let ghost = Color32::from_rgba_unmultiplied(29, 78, 216, 150);
         if let Some((a, b)) = ed.leader {
-            let s = Shape { geom: Geom::Leader { a, b, text: ed.buf.clone(), h }, weight: 0.13, layer: 0, class: 0 };
+            let s = Shape { geom: Geom::Leader { a, b, text: ed.buf.clone(), h }, weight: 0.13, layer: 0, class: 0, style: Style::default() };
             self.paint_shape(painter, rect, &s, Stroke::new(1.0, ghost));
         } else if ed.target.is_none() {
             self.paint_text(painter, rect, ed.at, &ed.buf, h, 0.0, ghost, false);
@@ -1862,6 +1985,74 @@ impl App {
             if done {
                 self.commit_text();
             }
+        }
+    }
+
+    /// 画面に描くための折れ線。円と円弧は拡大しても角ばらないよう、画面の大きさに合わせて細かくする
+    fn screen_polylines(&self, s: &Shape) -> Vec<Vec<P>> {
+        let n_for = |r: f64, sweep: f64| ((r * self.zoom * sweep / 4.0) as usize).clamp(12, 2000);
+        match &s.geom {
+            Geom::Circle { c, r } => vec![arc_points(*c, *r, 0.0, std::f64::consts::TAU, n_for(*r, std::f64::consts::TAU))],
+            Geom::Arc { c, r, start, sweep } => vec![arc_points(*c, *r, *start, *sweep, n_for(*r, *sweep))],
+            _ => {
+                let segs = s.segments();
+                let mut v: Vec<P> = segs.first().map(|s| vec![s.0]).unwrap_or_default();
+                v.extend(segs.iter().map(|s| s.1));
+                vec![v]
+            }
+        }
+    }
+
+    /// 塗りとハッチング
+    fn paint_fill(&self, painter: &egui::Painter, rect: Rect, s: &Shape, gray: bool) {
+        if s.style.fill == FillKind::None {
+            return;
+        }
+        let Some(outline) = (match &s.geom {
+            Geom::Circle { .. } => self.screen_polylines(s).pop().map(|mut v| {
+                v.pop();
+                v
+            }),
+            _ => s.outline(),
+        }) else {
+            return;
+        };
+        let [r, g, b] = s.style.fill_color;
+        let mut col = Color32::from_rgb(r, g, b);
+        if gray {
+            col = col.lerp_to_gamma(Color32::WHITE, 0.6);
+        }
+        let solid = |c: Color32| {
+            let mut mesh = egui::Mesh::default();
+            for &p in &outline {
+                mesh.colored_vertex(self.to_screen(rect, p), c);
+            }
+            for t in triangulate(&outline) {
+                mesh.add_triangle(t[0] as u32, t[1] as u32, t[2] as u32);
+            }
+            painter.add(egui::Shape::mesh(mesh));
+        };
+        let gap = HATCH_GAP * self.doc.scale;
+        match s.style.fill {
+            FillKind::Solid => solid(col),
+            FillKind::Hatch | FillKind::Cross => {
+                if gap * self.zoom < 3.0 {
+                    // 線が詰まりすぎるときは薄く塗って見せる
+                    solid(col.gamma_multiply(0.35));
+                    return;
+                }
+                let mut angles = vec![std::f64::consts::FRAC_PI_4];
+                if s.style.fill == FillKind::Cross {
+                    angles.push(-std::f64::consts::FRAC_PI_4);
+                }
+                let st = Stroke::new(1.0, col);
+                for a in angles {
+                    for (p, q) in hatch_lines(&outline, a, gap, 4000) {
+                        painter.line_segment([self.to_screen(rect, p), self.to_screen(rect, q)], st);
+                    }
+                }
+            }
+            FillKind::None => {}
         }
     }
 
@@ -1944,6 +2135,92 @@ fn file_title(p: &Path) -> String {
 }
 
 /// Ctrl（Macは⌘）＋キー。押した瞬間の修飾キーで判定する
+impl App {
+    /// PDF書き出しの設定（用紙の大きさと向き）
+    fn pdf_dialog_ui(&mut self, ctx: &egui::Context) {
+        let Some(dlg) = self.pdf_dialog.as_mut() else { return };
+        let mut go = false;
+        let mut close = false;
+        let fit = pdf::size_on_paper(&self.doc);
+        let scale = self.doc.scale;
+        egui::Modal::new(egui::Id::unique("pdf")).show(ctx, |ui| {
+            ui.heading("PDFで書き出す");
+            ui.add_space(6.0);
+            egui::Grid::new("pdfgrid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                ui.label("用紙");
+                ui.horizontal(|ui| {
+                    for p in pdf::Paper::ALL {
+                        ui.selectable_value(&mut dlg.paper, p, p.label());
+                    }
+                });
+                ui.end_row();
+                ui.label("向き");
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut dlg.landscape, true, "横");
+                    ui.selectable_value(&mut dlg.landscape, false, "縦");
+                });
+                ui.end_row();
+                ui.label("縮尺");
+                ui.label(format!("1:{scale}（表示バーで変えられます）"));
+                ui.end_row();
+            });
+            ui.add_space(6.0);
+            let (pw, ph) = dlg.paper.size(dlg.landscape);
+            match fit {
+                Some((w, h)) => {
+                    ui.label(format!("用紙の上での図面の大きさ: 幅 {w:.0} mm × 高さ {h:.0} mm（用紙 {pw:.0} × {ph:.0} mm）"));
+                    if w > pw || h > ph {
+                        ui.colored_label(Color32::from_rgb(194, 65, 12), "用紙からはみ出します。大きい用紙にするか、縮尺を小さくしてください");
+                    }
+                }
+                None => {
+                    ui.colored_label(Color32::from_rgb(194, 65, 12), "書き出す図形がありません");
+                }
+            }
+            ui.weak("見えているレイヤ・クラスの図形を、用紙の真ん中に縮尺どおりに置きます");
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.add_enabled(fit.is_some(), egui::Button::new("書き出す…")).clicked() {
+                    go = true;
+                }
+                if ui.button("やめる").clicked() {
+                    close = true;
+                }
+            });
+        });
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            close = true;
+        }
+        if go {
+            let (paper, landscape) = (dlg.paper, dlg.landscape);
+            self.pdf_paper = paper;
+            self.pdf_landscape = landscape;
+            self.pdf_dialog = None;
+            let name = format!("{}.pdf", self.title.trim_end_matches(&format!(".{FILE_EXT}")));
+            let mut fd = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).set_file_name(name);
+            if let Some(dir) = self.path.as_ref().and_then(|p| p.parent()) {
+                fd = fd.set_directory(dir);
+            }
+            if let Some(path) = fd.save_file() {
+                self.write_pdf(&path, paper, landscape);
+            }
+        } else if close {
+            self.pdf_dialog = None;
+        }
+    }
+
+    fn write_pdf(&mut self, path: &Path, paper: pdf::Paper, landscape: bool) {
+        let font = jp_font_bytes();
+        let no_font = font.is_none();
+        let result = pdf::export(&self.doc, paper, landscape, font).and_then(|bytes| std::fs::write(path, bytes).map_err(|e| format!("保存できませんでした: {e}")));
+        self.message = Some(match result {
+            Ok(()) if no_font => format!("PDFを書き出しました（日本語フォントが見つからないため文字は入っていません）\n{}", path.display()),
+            Ok(()) => format!("PDFを書き出しました\n{}", path.display()),
+            Err(e) => e,
+        });
+    }
+}
+
 fn cmd_key(i: &egui::InputState, key: egui::Key, shift: bool) -> bool {
     i.events.iter().any(|e| {
         matches!(e, egui::Event::Key { key: k, pressed: true, modifiers, .. }
@@ -1995,5 +2272,6 @@ impl eframe::App for App {
         egui::CentralPanel::no_frame().show(ui, |ui| self.canvas(ui));
         self.dialogs(&ctx);
         self.nav_dialogs(&ctx);
+        self.pdf_dialog_ui(&ctx);
     }
 }

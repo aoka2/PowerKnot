@@ -153,6 +153,221 @@ pub struct Shape {
     /// クラスの番号（Class::id）。0 は「一般」
     #[serde(default)]
     pub class: u32,
+    /// 線の色・線種・塗り
+    #[serde(default)]
+    pub style: Style,
+}
+
+/// 線種。長さは紙の上の mm（縮尺を変えても紙の上では同じ）
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Dash {
+    #[default]
+    Solid,
+    Dashed,
+    Dotted,
+    Chain,
+    Chain2,
+}
+
+impl Dash {
+    pub const ALL: [Dash; 5] = [Dash::Solid, Dash::Dashed, Dash::Dotted, Dash::Chain, Dash::Chain2];
+    pub fn label(self) -> &'static str {
+        match self {
+            Dash::Solid => "実線",
+            Dash::Dashed => "破線",
+            Dash::Dotted => "点線",
+            Dash::Chain => "一点鎖線",
+            Dash::Chain2 => "二点鎖線",
+        }
+    }
+    /// 描く長さ、空ける長さ、… の繰り返し（紙の上の mm）。実線は空
+    pub fn pattern(self) -> &'static [f64] {
+        match self {
+            Dash::Solid => &[],
+            Dash::Dashed => &[3.0, 1.0],
+            Dash::Dotted => &[0.4, 0.8],
+            Dash::Chain => &[8.0, 1.0, 0.6, 1.0],
+            Dash::Chain2 => &[8.0, 1.0, 0.6, 1.0, 0.6, 1.0],
+        }
+    }
+}
+
+/// 塗り
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum FillKind {
+    #[default]
+    None,
+    Solid,
+    /// 斜線のハッチング（45°）
+    Hatch,
+    /// 交差したハッチング
+    Cross,
+}
+
+impl FillKind {
+    pub const ALL: [FillKind; 4] = [FillKind::None, FillKind::Solid, FillKind::Hatch, FillKind::Cross];
+    pub fn label(self) -> &'static str {
+        match self {
+            FillKind::None => "なし",
+            FillKind::Solid => "塗りつぶし",
+            FillKind::Hatch => "斜線",
+            FillKind::Cross => "クロス",
+        }
+    }
+}
+
+/// ハッチングの線の間隔（紙の上の mm）
+pub const HATCH_GAP: f64 = 2.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Style {
+    pub color: [u8; 3],
+    pub dash: Dash,
+    pub fill: FillKind,
+    pub fill_color: [u8; 3],
+}
+
+impl Default for Style {
+    fn default() -> Self {
+        Style { color: [0, 0, 0], dash: Dash::Solid, fill: FillKind::None, fill_color: [210, 210, 210] }
+    }
+}
+
+/// 折れ線を線種のパターンで切る。描く部分だけを返す（パターンは図面上の mm）
+pub fn dash_polyline(pts: &[P], pattern: &[f64]) -> Vec<Vec<P>> {
+    let total: f64 = pattern.iter().sum();
+    if pattern.is_empty() || total <= 0.0 {
+        return vec![pts.to_vec()];
+    }
+    let mut out: Vec<Vec<P>> = Vec::new();
+    let mut idx = 0; // パターンの何番目か
+    let mut left = pattern[0]; // その区切りの残り
+    let mut cur: Vec<P> = Vec::new();
+    if let Some(&p0) = pts.first() {
+        cur.push(p0);
+    }
+    for w in pts.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let len = a.dist(b);
+        let mut t = 0.0;
+        while len - t > 1e-12 {
+            let step = left.min(len - t);
+            t += step;
+            left -= step;
+            let q = P::new(a.x + (b.x - a.x) * t / len, a.y + (b.y - a.y) * t / len);
+            if idx % 2 == 0 {
+                cur.push(q);
+            }
+            if left <= 1e-12 {
+                if idx % 2 == 0 && cur.len() > 1 {
+                    out.push(std::mem::take(&mut cur));
+                }
+                cur.clear();
+                idx = (idx + 1) % pattern.len();
+                left = pattern[idx];
+                if idx % 2 == 0 {
+                    cur.push(q);
+                }
+            }
+        }
+    }
+    if cur.len() > 1 {
+        out.push(cur);
+    }
+    out
+}
+
+/// 点が多角形の中にあるか
+pub fn point_in_poly(p: P, poly: &[P]) -> bool {
+    let mut inside = false;
+    let n = poly.len();
+    for i in 0..n {
+        let (a, b) = (poly[i], poly[(i + n - 1) % n]);
+        if (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
+/// 多角形の中に、角度 ang（ラジアン）、間隔 gap の平行線を引く
+pub fn hatch_lines(poly: &[P], ang: f64, gap: f64, max_lines: usize) -> Vec<(P, P)> {
+    if poly.len() < 3 || gap <= 0.0 {
+        return vec![];
+    }
+    let o = P::new(0.0, 0.0);
+    let r: Vec<P> = poly.iter().map(|&q| rot(q, o, -ang)).collect();
+    let (lo, hi) = r.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), q| (lo.min(q.y), hi.max(q.y)));
+    let first = (lo / gap).ceil() as i64;
+    let last = (hi / gap).floor() as i64;
+    if last < first || (last - first) as usize > max_lines {
+        return vec![];
+    }
+    let mut out = Vec::new();
+    for k in first..=last {
+        let y = k as f64 * gap;
+        let mut xs: Vec<f64> = Vec::new();
+        for i in 0..r.len() {
+            let (a, b) = (r[i], r[(i + 1) % r.len()]);
+            if (a.y <= y) != (b.y <= y) {
+                xs.push(a.x + (y - a.y) * (b.x - a.x) / (b.y - a.y));
+            }
+        }
+        xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        for pair in xs.chunks_exact(2) {
+            out.push((rot(P::new(pair[0], y), o, ang), rot(P::new(pair[1], y), o, ang)));
+        }
+    }
+    out
+}
+
+/// 多角形を三角形に分ける（耳を切り取る方法）。画面で塗るときに使う
+pub fn triangulate(poly: &[P]) -> Vec<[usize; 3]> {
+    let n = poly.len();
+    if n < 3 {
+        return vec![];
+    }
+    let area: f64 = (0..n).map(|i| {
+        let (a, b) = (poly[i], poly[(i + 1) % n]);
+        a.x * b.y - b.x * a.y
+    }).sum();
+    let mut idx: Vec<usize> = if area >= 0.0 { (0..n).collect() } else { (0..n).rev().collect() };
+    let cross = |a: P, b: P, c: P| (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+    let mut out = Vec::new();
+    let mut guard = 0;
+    while idx.len() > 3 && guard < n * n {
+        guard += 1;
+        let m = idx.len();
+        let mut cut = false;
+        for i in 0..m {
+            let (ia, ib, ic) = (idx[(i + m - 1) % m], idx[i], idx[(i + 1) % m]);
+            let (a, b, c) = (poly[ia], poly[ib], poly[ic]);
+            if cross(a, b, c) <= 1e-12 {
+                continue;
+            }
+            let ear = idx.iter().all(|&j| {
+                if j == ia || j == ib || j == ic {
+                    return true;
+                }
+                let p = poly[j];
+                !(cross(a, b, p) >= 0.0 && cross(b, c, p) >= 0.0 && cross(c, a, p) >= 0.0)
+            });
+            if ear {
+                out.push([ia, ib, ic]);
+                idx.remove(i);
+                cut = true;
+                break;
+            }
+        }
+        if !cut {
+            break;
+        }
+    }
+    if idx.len() == 3 {
+        out.push([idx[0], idx[1], idx[2]]);
+    }
+    out
 }
 
 pub fn rot(p: P, c: P, ang: f64) -> P {
@@ -251,8 +466,29 @@ impl Shape {
         }
     }
 
-    /// 図形までの距離（クリックで選ぶとき）
+    /// 塗れる図形の外形（閉じた形だけ）
+    pub fn outline(&self) -> Option<Vec<P>> {
+        match &self.geom {
+            Geom::Rect { a, b } => Some(rect_corners(*a, *b).to_vec()),
+            Geom::Poly { pts, closed: true } if pts.len() > 2 => Some(pts.clone()),
+            Geom::Circle { c, r } => {
+                let mut v = arc_points(*c, *r, 0.0, std::f64::consts::TAU, CIRCLE_SEGS);
+                v.pop();
+                Some(v)
+            }
+            _ => None,
+        }
+    }
+
+    /// 図形までの距離（クリックで選ぶとき）。塗ってある図形は中をクリックしても当たる
     pub fn dist(&self, p: P) -> f64 {
+        if self.style.fill != FillKind::None {
+            if let Some(o) = self.outline() {
+                if point_in_poly(p, &o) {
+                    return 0.0;
+                }
+            }
+        }
         match &self.geom {
             Geom::Circle { c, r } => (p.dist(*c) - r).abs(),
             Geom::Arc { c, r, start, sweep } => {
@@ -656,8 +892,8 @@ impl Doc {
     }
 
     pub fn sample() -> Self {
-        let s = |g, weight, layer, class| Shape { geom: g, weight, layer, class };
-        Doc {
+        let s = |g, weight, layer, class| Shape { geom: g, weight, layer, class, style: Style::default() };
+        let mut d = Doc {
             shapes: vec![
                 s(Geom::Rect { a: P::new(-2000.0, -2000.0), b: P::new(9280.0, 6550.0) }, 0.18, 1, 0),
                 s(Geom::Rect { a: P::new(0.0, 0.0), b: P::new(7280.0, 4550.0) }, 0.35, 0, 1),
@@ -680,7 +916,11 @@ impl Doc {
             active_layer: 0,
             active_class: 1,
             scale: 100.0,
-        }
+        };
+        d.shapes[0].style.dash = Dash::Chain2; // 敷地の線
+        d.shapes[3].style.fill = FillKind::Solid; // 家具
+        d.shapes[3].style.fill_color = [254, 240, 138];
+        d
     }
 
     /// 読み込んだデータの食い違いを直す（古いファイルや手で書き換えたファイル向け）
@@ -812,7 +1052,7 @@ mod tests {
 
     #[test]
     fn resize_keeps_reference_point() {
-        let mut s = Shape { geom: Geom::Rect { a: P::new(0.0, 0.0), b: P::new(100.0, 50.0) }, weight: 0.25, layer: 0, class: 0 };
+        let mut s = Shape { geom: Geom::Rect { a: P::new(0.0, 0.0), b: P::new(100.0, 50.0) }, weight: 0.25, layer: 0, class: 0, style: Style::default() };
         let r = RefPoint { row: 0, col: 2 }; // 右上
         let before = s.bbox().ref_point(r);
         s.resize(200.0, 80.0, r);
@@ -823,7 +1063,7 @@ mod tests {
 
     #[test]
     fn rect_has_8_snap_points() {
-        let s = Shape { geom: Geom::Rect { a: P::new(0.0, 0.0), b: P::new(10.0, 10.0) }, weight: 0.25, layer: 0, class: 0 };
+        let s = Shape { geom: Geom::Rect { a: P::new(0.0, 0.0), b: P::new(10.0, 10.0) }, weight: 0.25, layer: 0, class: 0, style: Style::default() };
         assert_eq!(s.snap_points().len(), 8);
     }
 
@@ -850,7 +1090,7 @@ mod tests {
 
     #[test]
     fn box_select() {
-        let line = |ax, ay, bx, by| Shape { geom: Geom::Line { a: P::new(ax, ay), b: P::new(bx, by) }, weight: 0.25, layer: 0, class: 0 };
+        let line = |ax, ay, bx, by| Shape { geom: Geom::Line { a: P::new(ax, ay), b: P::new(bx, by) }, weight: 0.25, layer: 0, class: 0, style: Style::default() };
         let d = Doc { shapes: vec![line(1.0, 1.0, 2.0, 2.0), line(1.0, 1.0, 20.0, 1.0), line(-5.0, 5.0, 15.0, 5.0), line(30.0, 30.0, 40.0, 40.0)], ..Default::default() };
         let bb = BBox::from_points(P::new(0.0, 0.0), P::new(10.0, 10.0));
         assert_eq!(d.in_box(bb, false), vec![0]);
@@ -886,11 +1126,11 @@ mod tests {
     #[test]
     fn circle_and_arc() {
         use std::f64::consts::*;
-        let c = Shape { geom: Geom::Circle { c: P::new(0.0, 0.0), r: 10.0 }, weight: 0.25, layer: 0, class: 0 };
+        let c = Shape { geom: Geom::Circle { c: P::new(0.0, 0.0), r: 10.0 }, weight: 0.25, layer: 0, class: 0, style: Style::default() };
         assert!((c.dist(P::new(12.0, 0.0)) - 2.0).abs() < 1e-9);
         assert!((c.bbox().w() - 20.0).abs() < 1e-9);
         // 0°から90°の円弧: 外枠は 0..10 x 0..10
-        let mut a = Shape { geom: Geom::Arc { c: P::new(0.0, 0.0), r: 10.0, start: 0.0, sweep: FRAC_PI_2 }, weight: 0.25, layer: 0, class: 0 };
+        let mut a = Shape { geom: Geom::Arc { c: P::new(0.0, 0.0), r: 10.0, start: 0.0, sweep: FRAC_PI_2 }, weight: 0.25, layer: 0, class: 0, style: Style::default() };
         let bb = a.bbox();
         assert!(bb.min.x.abs() < 1e-9 && (bb.max.x - 10.0).abs() < 1e-9 && (bb.max.y - 10.0).abs() < 1e-9);
         // 左右反転すると 90°から180°
@@ -902,7 +1142,7 @@ mod tests {
 
     #[test]
     fn rotate_rect() {
-        let mut r = Shape { geom: Geom::Rect { a: P::new(0.0, 0.0), b: P::new(20.0, 10.0) }, weight: 0.25, layer: 0, class: 0 };
+        let mut r = Shape { geom: Geom::Rect { a: P::new(0.0, 0.0), b: P::new(20.0, 10.0) }, weight: 0.25, layer: 0, class: 0, style: Style::default() };
         r.rotate_about(P::new(0.0, 0.0), std::f64::consts::FRAC_PI_2);
         assert!(matches!(r.geom, Geom::Rect { .. }));
         let bb = r.bbox();
@@ -933,7 +1173,7 @@ mod tests {
     #[test]
     fn text_box_and_scale() {
         let mut d = Doc::default();
-        d.shapes.push(Shape { geom: Geom::Text { p: P::new(0.0, 0.0), text: "AB\n平面図".into(), h: 250.0, angle: 0.0 }, weight: 0.25, layer: 0, class: 0 });
+        d.shapes.push(Shape { geom: Geom::Text { p: P::new(0.0, 0.0), text: "AB\n平面図".into(), h: 250.0, angle: 0.0 }, weight: 0.25, layer: 0, class: 0, style: Style::default() });
         let bb = d.shapes[0].bbox();
         assert!((bb.w() - 750.0).abs() < 1e-9); // 全角3文字
         assert!((bb.h() - 250.0 * 2.25).abs() < 1e-9);
@@ -946,8 +1186,33 @@ mod tests {
     }
 
     #[test]
+    fn dashes_hatch_and_fill() {
+        // 10 の長さを 3 描いて 1 空ける → 描く部分は 3, 3, 2
+        let d = dash_polyline(&[P::new(0.0, 0.0), P::new(10.0, 0.0)], &[3.0, 1.0]);
+        let lens: Vec<f64> = d.iter().map(|v| v.windows(2).map(|w| w[0].dist(w[1])).sum()).collect();
+        assert_eq!(lens.len(), 3);
+        assert!((lens[0] - 3.0).abs() < 1e-9 && (lens[2] - 2.0).abs() < 1e-9);
+        // 角をまたいでも続く
+        let d = dash_polyline(&[P::new(0.0, 0.0), P::new(2.0, 0.0), P::new(2.0, 2.0)], &[3.0, 1.0]);
+        assert_eq!(d[0].len(), 3);
+        // 10×10 の正方形に間隔 1 の水平線 → 中を通る線は 9 本（端の 0 と 10 は数え方で入らないことがある）
+        let sq = [P::new(0.0, 0.0), P::new(10.0, 0.0), P::new(10.0, 10.0), P::new(0.0, 10.0)];
+        let h = hatch_lines(&sq, 0.0, 1.0, 1000);
+        assert!(h.len() >= 9 && h.len() <= 11);
+        assert!(h.iter().all(|(a, b)| (a.dist(*b) - 10.0).abs() < 1e-9));
+        // L字（へこんだ形）も三角形に分けられる
+        let l = [P::new(0.0, 0.0), P::new(2.0, 0.0), P::new(2.0, 1.0), P::new(1.0, 1.0), P::new(1.0, 2.0), P::new(0.0, 2.0)];
+        assert_eq!(triangulate(&l).len(), 4);
+        // 塗った四角形は中をクリックしても選べる
+        let mut r = Shape { geom: Geom::Rect { a: P::new(0.0, 0.0), b: P::new(10.0, 10.0) }, weight: 0.25, layer: 0, class: 0, style: Style::default() };
+        assert!(r.dist(P::new(5.0, 5.0)) > 4.0);
+        r.style.fill = FillKind::Solid;
+        assert_eq!(r.dist(P::new(5.0, 5.0)), 0.0);
+    }
+
+    #[test]
     fn hit_line() {
-        let d = Doc { shapes: vec![Shape { geom: Geom::Line { a: P::new(0.0, 0.0), b: P::new(100.0, 0.0) }, weight: 0.25, layer: 0, class: 0 }], ..Default::default() };
+        let d = Doc { shapes: vec![Shape { geom: Geom::Line { a: P::new(0.0, 0.0), b: P::new(100.0, 0.0) }, weight: 0.25, layer: 0, class: 0, style: Style::default() }], ..Default::default() };
         assert_eq!(d.hit(P::new(50.0, 3.0), 5.0), Some(0));
         assert_eq!(d.hit(P::new(50.0, 30.0), 5.0), None);
     }
