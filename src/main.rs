@@ -4,6 +4,8 @@
 mod model;
 mod nav;
 mod pdf;
+mod sheet;
+mod sheet_ui;
 
 const CLIP_MARK: &str = "PowerKnot図形:";
 
@@ -11,6 +13,7 @@ use eframe::egui;
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 use model::*;
 use nav::*;
+use sheet_ui::*;
 use std::path::{Path, PathBuf};
 
 fn main() -> eframe::Result {
@@ -182,6 +185,16 @@ struct App {
     pdf_dialog: Option<PdfDialog>,
     pdf_paper: pdf::Paper,
     pdf_landscape: bool,
+    // シートレイヤ
+    view: View,
+    saved_design_view: (P, f64),
+    sheet_fit: bool,
+    sheet_sel: Option<u32>,
+    sheet_drag: Option<SheetDrag>,
+    sheet_dialog: Option<SheetDialog>,
+    delete_sheet: Option<DeleteSheet>,
+    /// 線種・ハッチングの長さ（紙の上の mm）を、描いている座標の長さに直す倍率
+    paint_k: f64,
 }
 
 struct PdfDialog {
@@ -257,6 +270,14 @@ impl App {
             pdf_dialog: None,
             pdf_paper: pdf::Paper::A3,
             pdf_landscape: true,
+            view: View::Design,
+            saved_design_view: (P::new(0.0, 0.0), 0.12),
+            sheet_fit: false,
+            sheet_sel: None,
+            sheet_drag: None,
+            sheet_dialog: None,
+            delete_sheet: None,
+            paint_k: 100.0,
             nav_tab: NavTab::default(),
             name_dialog: None,
             delete_layer: None,
@@ -267,6 +288,7 @@ impl App {
 
     fn take_state(&mut self) -> TabState {
         self.text_edit = None;
+        self.leave_sheet();
         TabState {
             doc: std::mem::take(&mut self.doc),
             selected: std::mem::take(&mut self.selected),
@@ -876,6 +898,8 @@ impl App {
         if ctx.egui_wants_keyboard_input()
             || self.pending_close.is_some()
             || self.pdf_dialog.is_some()
+            || self.sheet_dialog.is_some()
+            || self.delete_sheet.is_some()
             || self.confirm_quit
             || self.message.is_some()
             || self.name_dialog.is_some()
@@ -883,12 +907,13 @@ impl App {
         {
             return; // 数値入力中や確認中はショートカットを効かせない
         }
+        let in_sheet = self.in_sheet().is_some();
         let before = self.tool;
         // 道具のキー。修飾キーは押した瞬間のものを見る（Alt+1 を取りこぼさないように）
         ctx.input(|i| {
             for e in &i.events {
                 let egui::Event::Key { key, pressed: true, modifiers, .. } = e else { continue };
-                if modifiers.command {
+                if modifiers.command || in_sheet {
                     continue;
                 }
                 let t = match (key, modifiers.alt) {
@@ -969,6 +994,22 @@ impl App {
         if prev && n > 1 {
             self.switch_to((self.active + n - 1) % n);
         }
+        if in_sheet {
+            // シートレイヤでは、元に戻す・やり直し・ビューポートの削除と選択の解除だけ
+            if undo {
+                self.do_undo();
+            }
+            if redo {
+                self.do_redo();
+            }
+            if del {
+                self.delete_viewport();
+            }
+            if esc {
+                self.sheet_sel = None;
+            }
+            return;
+        }
         let (rl, rr) = ctx.input(|i| (cmd_key(i, egui::Key::L, false), cmd_key(i, egui::Key::L, true)));
         if rl {
             self.rotate_selected_center(90.0);
@@ -1037,7 +1078,11 @@ impl App {
                 }
                 ui.separator();
                 if ui.button("PDFで書き出す…").clicked() {
-                    self.pdf_dialog = Some(PdfDialog { paper: self.pdf_paper, landscape: self.pdf_landscape });
+                    if self.in_sheet().is_some() {
+                        self.export_sheet_pdf(); // シートレイヤはその用紙のまま書き出す
+                    } else {
+                        self.pdf_dialog = Some(PdfDialog { paper: self.pdf_paper, landscape: self.pdf_landscape });
+                    }
                 }
             });
             ui.menu_button("編集", |ui| {
@@ -1535,6 +1580,7 @@ impl App {
         let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, Color32::WHITE);
+        self.paint_k = self.doc.scale;
 
         if self.fit_all {
             self.fit_all = false;
@@ -1949,7 +1995,7 @@ impl App {
             }
             _ => {
                 // 線種のパターン（紙の上の mm）を図面の mm に直す。画面で細かすぎるときは実線で描く
-                let pat: Vec<f64> = s.style.dash.pattern().iter().map(|v| v * self.doc.scale).collect();
+                let pat: Vec<f64> = s.style.dash.pattern().iter().map(|v| v * self.paint_k).collect();
                 let dashed = !pat.is_empty() && pat.iter().sum::<f64>() * self.zoom >= 4.0;
                 if !dashed {
                     if let Geom::Circle { c, r } = &s.geom {
@@ -2078,7 +2124,7 @@ impl App {
             }
             painter.add(egui::Shape::mesh(mesh));
         };
-        let gap = HATCH_GAP * self.doc.scale;
+        let gap = HATCH_GAP * self.paint_k;
         match s.style.fill {
             FillKind::Solid => solid(col),
             FillKind::Hatch | FillKind::Cross => {
@@ -2300,12 +2346,34 @@ impl eframe::App for App {
         }
 
         egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
-        egui::Panel::top("viewbar").show(ui, |ui| self.view_bar(ui));
+        egui::Panel::top("viewbar").show(ui, |ui| {
+            if self.in_sheet().is_some() {
+                self.sheet_view_bar(ui)
+            } else {
+                self.view_bar(ui)
+            }
+        });
         egui::Panel::top("tabs").show(ui, |ui| self.tab_bar(ui));
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
-        egui::Panel::left("tools").exact_size(140.0).show(ui, |ui| self.tool_palette(ui));
+        let in_sheet = self.in_sheet().is_some();
+        egui::Panel::left("tools").exact_size(140.0).show(ui, |ui| {
+            if in_sheet {
+                ui.add_enabled_ui(false, |ui| self.tool_palette(ui));
+                ui.add_space(8.0);
+                ui.weak("シートレイヤでは\nビューポートを\n選んで動かします");
+            } else {
+                self.tool_palette(ui);
+            }
+        });
         egui::Panel::right("palettes").exact_size(300.0).show(ui, |ui| {
             egui::ScrollArea::vertical().id_salt("palettes_scroll").show(ui, |ui| {
+                if in_sheet {
+                    self.sheet_palette(ui);
+                    ui.add_space(10.0);
+                    ui.separator();
+                    self.nav_palette(ui);
+                    return;
+                }
                 self.info_palette(ui);
                 ui.add_space(10.0);
                 ui.separator();
@@ -2315,9 +2383,16 @@ impl eframe::App for App {
                 self.nav_palette(ui);
             });
         });
-        egui::CentralPanel::no_frame().show(ui, |ui| self.canvas(ui));
+        egui::CentralPanel::no_frame().show(ui, |ui| {
+            if self.in_sheet().is_some() {
+                self.sheet_canvas(ui)
+            } else {
+                self.canvas(ui)
+            }
+        });
         self.dialogs(&ctx);
         self.nav_dialogs(&ctx);
         self.pdf_dialog_ui(&ctx);
+        self.sheet_dialogs(&ctx);
     }
 }

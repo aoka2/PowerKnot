@@ -35,7 +35,7 @@ pub struct DeleteLayer {
     pub count: usize,
 }
 
-fn vis_button(ui: &mut egui::Ui, vis: Vis) -> bool {
+pub(crate) fn vis_button(ui: &mut egui::Ui, vis: Vis) -> bool {
     let (txt, tip) = match vis {
         Vis::Show => ("◉", "表示（クリックでグレー）"),
         Vis::Gray => ("◐", "グレー表示（クリックで非表示）"),
@@ -299,9 +299,8 @@ impl App {
         match self.nav_tab {
             NavTab::Class => self.class_list(ui),
             NavTab::DesignLayer => self.layer_list(ui),
-            NavTab::SheetLayer | NavTab::Viewport => {
-                ui.weak("シートレイヤとビューポートは、ステップ3で作ります");
-            }
+            NavTab::SheetLayer => self.sheet_list(ui),
+            NavTab::Viewport => self.viewport_list(ui),
         }
     }
 

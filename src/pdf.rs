@@ -11,39 +11,12 @@ use krilla::surface::Surface;
 use krilla::text::{Font, TextDirection};
 use krilla::Document;
 use skrifa::MetadataProvider;
+use std::sync::Arc;
 
 /// 1 mm は何ポイントか
 const PT: f64 = 72.0 / 25.4;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Paper {
-    A4,
-    A3,
-    A2,
-    A1,
-}
-
-impl Paper {
-    pub const ALL: [Paper; 4] = [Paper::A4, Paper::A3, Paper::A2, Paper::A1];
-    pub fn label(self) -> &'static str {
-        match self {
-            Paper::A4 => "A4",
-            Paper::A3 => "A3",
-            Paper::A2 => "A2",
-            Paper::A1 => "A1",
-        }
-    }
-    /// 横向きの幅と高さ（mm）
-    pub fn size(self, landscape: bool) -> (f64, f64) {
-        let (w, h) = match self {
-            Paper::A4 => (297.0, 210.0),
-            Paper::A3 => (420.0, 297.0),
-            Paper::A2 => (594.0, 420.0),
-            Paper::A1 => (841.0, 594.0),
-        };
-        if landscape { (w, h) } else { (h, w) }
-    }
-}
+pub use crate::sheet::Paper;
 
 /// 印刷する図形（非表示のレイヤ・クラスは除く）全体の外枠
 pub fn print_bbox(doc: &Doc) -> Option<BBox> {
@@ -59,25 +32,29 @@ pub fn size_on_paper(doc: &Doc) -> Option<(f64, f64)> {
     print_bbox(doc).map(|bb| (bb.w() / doc.scale, bb.h() / doc.scale))
 }
 
-struct Ctx {
+type FontData = Option<(Font, Arc<Vec<u8>>)>;
+
+/// 図面の点を用紙に写す決まり: 図面の center が用紙の origin（mm、左下が原点）に来て、1/scale 倍
+struct Ctx<'a> {
     scale: f64,
     center: P,
-    paper: (f64, f64),
-    font: Option<(Font, Vec<u8>)>,
+    origin: P,
+    paper_h: f64,
+    font: &'a FontData,
 }
 
-impl Ctx {
+impl Ctx<'_> {
     /// 図面の点 → 用紙の点（ポイント、左上が原点、下向きがプラス）
     fn pt(&self, p: P) -> Point {
-        let x = (p.x - self.center.x) / self.scale + self.paper.0 / 2.0;
-        let y = self.paper.1 / 2.0 - (p.y - self.center.y) / self.scale;
+        let x = self.origin.x + (p.x - self.center.x) / self.scale;
+        let y = self.paper_h - (self.origin.y + (p.y - self.center.y) / self.scale);
         Point::from_xy((x * PT) as f32, (y * PT) as f32)
     }
 
     /// 文字の幅（図面の mm）。フォントの字幅で測る
     fn text_w(&self, text: &str, h: f64) -> f64 {
-        let Some((_, data)) = &self.font else { return text_width(text, h) };
-        let Ok(f) = skrifa::FontRef::from_index(data, 0) else { return text_width(text, h) };
+        let Some((_, data)) = self.font else { return text_width(text, h) };
+        let Ok(f) = skrifa::FontRef::from_index(data.as_slice(), 0) else { return text_width(text, h) };
         let cmap = f.charmap();
         let m = f.glyph_metrics(skrifa::instance::Size::new(1.0), skrifa::instance::LocationRef::default());
         text.chars().map(|c| cmap.map(c).and_then(|g| m.advance_width(g)).map_or(0.6, |w| w as f64)).sum::<f64>() * h
@@ -164,7 +141,7 @@ fn draw_arrow(surface: &mut Surface, ctx: &Ctx, tip: P, from: P, h: f64, c: [u8;
 
 /// 文字を描く。top は1行目の左上（center なら上の真ん中）
 fn draw_text(surface: &mut Surface, ctx: &Ctx, top: P, text: &str, h: f64, angle: f64, c: [u8; 3], center: bool) {
-    let Some((font, _)) = &ctx.font else { return };
+    let Some((font, _)) = ctx.font else { return };
     let size_pt = (h / ctx.scale * PT) as f32;
     let o = ctx.pt(top);
     // 用紙は下向きがプラスなので、反時計回りの角度は逆向きに回す
@@ -257,12 +234,20 @@ fn draw_shape(surface: &mut Surface, ctx: &Ctx, s: &Shape, gray: bool) {
     }
 }
 
-/// PDF を作る。font_data は日本語フォント（.ttc なら最初の書体を使う）
+fn load_font(font_data: Option<Vec<u8>>) -> FontData {
+    font_data.and_then(|d| {
+        let d = Arc::new(d);
+        Font::new(d.clone().into(), 0).map(|f| (f, d))
+    })
+}
+
+/// 見えているデザインレイヤの図形を、縮尺どおり用紙の真ん中に置いた PDF を作る。
+/// font_data は日本語フォント（.ttc なら最初の書体を使う）
 pub fn export(doc: &Doc, paper: Paper, landscape: bool, font_data: Option<Vec<u8>>) -> Result<Vec<u8>, String> {
     let (pw, ph) = paper.size(landscape);
     let bb = print_bbox(doc).ok_or("書き出す図形がありません")?;
-    let font = font_data.and_then(|d| Font::new(d.clone().into(), 0).map(|f| (f, d)));
-    let ctx = Ctx { scale: doc.scale, center: bb.min.mid(bb.max), paper: (pw, ph), font };
+    let font = load_font(font_data);
+    let ctx = Ctx { scale: doc.scale, center: bb.min.mid(bb.max), origin: P::new(pw / 2.0, ph / 2.0), paper_h: ph, font: &font };
     let mut document = Document::new();
     let mut page = document.start_page_with(PageSettings::from_wh((pw * PT) as f32, (ph * PT) as f32).ok_or("用紙の大きさが変です")?);
     let mut surface = page.surface();
@@ -271,6 +256,47 @@ pub fn export(doc: &Doc, paper: Paper, landscape: bool, font_data: Option<Vec<u8
         match doc.vis_of(s) {
             Vis::Hide => {}
             v => draw_shape(&mut surface, &ctx, s, v == Vis::Gray),
+        }
+    }
+    surface.finish();
+    page.finish();
+    document.finish().map_err(|e| format!("PDFを作れませんでした: {e:?}"))
+}
+
+/// シートレイヤを1枚の PDF にする（図枠、ビューポート、タイトル）
+pub fn export_sheet(doc: &Doc, sheet: &crate::sheet::Sheet, font_data: Option<Vec<u8>>) -> Result<Vec<u8>, String> {
+    let (pw, ph) = sheet.paper.size(sheet.landscape);
+    let font = load_font(font_data);
+    let paper = Ctx { scale: 1.0, center: P::new(0.0, 0.0), origin: P::new(0.0, 0.0), paper_h: ph, font: &font };
+    let mut document = Document::new();
+    let mut page = document.start_page_with(PageSettings::from_wh((pw * PT) as f32, (ph * PT) as f32).ok_or("用紙の大きさが変です")?);
+    let mut surface = page.surface();
+    for vp in &sheet.viewports {
+        let ctx = Ctx { scale: vp.scale, center: vp.target, origin: vp.center, paper_h: ph, font: &font };
+        let bb = vp.rect();
+        if let Some(clip) = path_of(&paper, &rect_corners(bb.min, bb.max), true) {
+            surface.push_clip_path(&clip, &krilla::paint::FillRule::NonZero);
+            for i in doc.draw_order() {
+                let s = &doc.shapes[i];
+                match vp.vis_of(s) {
+                    Vis::Hide => {}
+                    v => draw_shape(&mut surface, &ctx, s, v == Vis::Gray),
+                }
+            }
+            surface.pop();
+        }
+        if vp.show_title {
+            let (p, h) = vp.title_pos();
+            draw_text(&mut surface, &paper, p, &vp.title_text(), h, 0.0, [0, 0, 0], false);
+        }
+    }
+    if sheet.frame {
+        let (lines, texts) = sheet.frame_parts(&doc.project);
+        for (a, b, w) in lines {
+            draw_line(&mut surface, &paper, a, b, &stroke_of([0, 0, 0], w, Dash::Solid));
+        }
+        for (p, t, h) in texts {
+            draw_text(&mut surface, &paper, p, &t, h, 0.0, [0, 0, 0], false);
         }
     }
     surface.finish();
@@ -303,5 +329,8 @@ mod tests {
         doc.shapes[2].style.color = [220, 38, 38];
         let bytes = export(&doc, Paper::A3, true, Some(font)).unwrap();
         std::fs::write(std::env::temp_dir().join("powerknot_sample.pdf"), bytes).unwrap();
+        let sheet = doc.sheets[0].clone();
+        let bytes = export_sheet(&doc, &sheet, std::fs::read("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc").ok()).unwrap();
+        std::fs::write(std::env::temp_dir().join("powerknot_sheet.pdf"), bytes).unwrap();
     }
 }

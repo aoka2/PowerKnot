@@ -1,6 +1,7 @@
 //! 図形データと計算（画面とは切り離した土台）。
 //! 座標の単位は mm、Y は上向きがプラス。
 
+use crate::sheet::Sheet;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Default, Serialize, Deserialize)]
@@ -938,6 +939,10 @@ pub struct Doc {
     pub active_class: u32,
     /// 縮尺の分母（100 なら 1:100）
     pub scale: f64,
+    /// シートレイヤ（印刷する用紙）
+    pub sheets: Vec<Sheet>,
+    /// 工事名（図枠に書く）
+    pub project: String,
 }
 
 impl Default for Doc {
@@ -949,6 +954,8 @@ impl Default for Doc {
             active_layer: 0,
             active_class: 0,
             scale: 100.0,
+            sheets: vec![],
+            project: String::new(),
         }
     }
 }
@@ -966,7 +973,7 @@ pub const FILE_EXT: &str = "pkn";
 
 impl Doc {
     pub fn to_file_string(&self) -> String {
-        let f = FileV1 { format: "PowerKnot".into(), version: 3, doc: self.clone() };
+        let f = FileV1 { format: "PowerKnot".into(), version: 4, doc: self.clone() };
         serde_json::to_string_pretty(&f).expect("serialize")
     }
 
@@ -975,7 +982,7 @@ impl Doc {
         if f.format != "PowerKnot" {
             return Err("PowerKnot のファイルではありません".into());
         }
-        if f.version > 3 {
+        if f.version > 4 {
             return Err(format!("新しい版（{}）のファイルです。アプリを更新してください", f.version));
         }
         let mut d = f.doc;
@@ -1008,10 +1015,18 @@ impl Doc {
             active_layer: 0,
             active_class: 1,
             scale: 100.0,
+            sheets: vec![],
+            project: "見本邸".into(),
         };
         d.shapes[0].style.dash = Dash::Chain2; // 敷地の線
         d.shapes[3].style.fill = FillKind::Solid; // 家具
         d.shapes[3].style.fill_color = [254, 240, 138];
+        // シートレイヤ A-01 に、平面図を 1:100 で貼っておく
+        let mut sheet = Sheet::default();
+        let mut vp = d.make_viewport(&sheet);
+        vp.name = "1F 平面図".into();
+        sheet.viewports.push(vp);
+        d.sheets.push(sheet);
         d
     }
 
