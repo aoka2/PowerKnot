@@ -280,7 +280,10 @@ fn resolve(id: u32, defs: &HashMap<u32, Vec<Shape>>, memo: &mut HashMap<u32, Arc
             *local = resolve(*inner, defs, memo, depth + 1);
         }
     }
-    let v = Arc::new(v);
+    // 中の壁の角のつながりとドア・窓の切り欠き
+    let mut tmp = Doc { shapes: v, ..Default::default() };
+    tmp.refresh_arch();
+    let v = Arc::new(tmp.shapes);
     memo.insert(id, v.clone());
     v
 }
@@ -347,5 +350,50 @@ mod tests {
         let dxf = String::from_utf8_lossy(&crate::dxf::export(&d)).into_owned();
         assert_eq!(dxf.lines().filter(|l| l.trim() == "POLYLINE").count(), 2);
         assert!(crate::pdf::export(&d, crate::pdf::Paper::A4, true, None).is_ok());
+    }
+
+    #[test]
+    fn walls_inside_symbol_keep_shape() {
+        use crate::arch::*;
+        let mut st = Style::default();
+        st.fill = FillKind::Solid;
+        let wall = |ax: f64, ay: f64, bx: f64, by: f64| Shape { geom: Geom::Wall { a: P::new(ax, ay), b: P::new(bx, by), t: 100.0, cache: WallCache::default() }, weight: 0.35, layer: 0, class: 0, style: st };
+        let door = Shape { geom: Geom::Opening { p: P::new(500.0, 0.0), angle: 0.0, w: 400.0, t: 0.0, kind: OpeningKind::Door, hinge: false, swing: false }, weight: 0.13, layer: 0, class: 0, style: Style::default() };
+        let mut d = Doc { shapes: vec![wall(0.0, 0.0, 1000.0, 0.0), wall(1000.0, 0.0, 1000.0, 1000.0), door], ..Default::default() };
+        d.refresh_arch();
+        let before: Vec<Shape> = flatten(&d.shapes);
+        let bb = |v: &[Shape]| v.iter().map(|s| s.bbox()).reduce(|a, b| a.union(b)).unwrap();
+        let c = { let b = bb(&d.shapes); b.min.mid(b.max) };
+        let id = d.make_symbol("部屋", &[0, 1, 2]).unwrap();
+        // 置いた所で元と同じ形（同じ数の部品、同じ外枠）
+        let inst = d.symbol_instance(id, c, 0.0);
+        let after = flatten(std::slice::from_ref(&inst));
+        assert_eq!(after.len(), before.len());
+        let (b1, b2) = (bb(&before), bb(&after));
+        assert!(b1.min.dist(b2.min) < 1e-6 && b1.max.dist(b2.max) < 1e-6, "{b1:?} {b2:?}");
+    }
+
+    #[test]
+    fn moved_and_mirrored_wall_keeps_its_shape() {
+        use crate::arch::*;
+        let w0 = Shape { geom: Geom::Wall { a: P::new(0.0, 0.0), b: P::new(1000.0, 0.0), t: 100.0, cache: WallCache::default() }, weight: 0.35, layer: 0, class: 0, style: Style::default() };
+        let mut d = Doc { shapes: vec![w0.clone()], ..Default::default() };
+        d.refresh_arch();
+        let pts = |s: &Shape| {
+            let mut v: Vec<(i64, i64)> = wall_parts(s).iter().flat_map(|p| p.segments()).flat_map(|(a, b)| [a, b]).map(|p| (p.x.round() as i64, p.y.round() as i64)).collect();
+            v.sort();
+            v.dedup();
+            v
+        };
+        // 計算済みの壁を動かす・回す・反転しても、計算し直した形と同じ
+        let mut w = d.shapes[0].clone();
+        w.translate(300.0, 200.0);
+        w.rotate_about(P::new(0.0, 0.0), 0.5);
+        w.scale_about(P::new(0.0, 0.0), 1.0, -1.0);
+        let mut fresh = w0.clone();
+        fresh.translate(300.0, 200.0);
+        fresh.rotate_about(P::new(0.0, 0.0), 0.5);
+        fresh.scale_about(P::new(0.0, 0.0), 1.0, -1.0);
+        assert_eq!(pts(&w), pts(&fresh));
     }
 }

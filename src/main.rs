@@ -151,6 +151,8 @@ struct App {
     marquee: Option<Pos2>, // 範囲選択の始点（画面座標）
     second: Option<P>,     // 3回クリックする道具（円弧、回転）の2点目
     snap_center: bool,
+    snap_inter: bool,
+    snap_on: bool,
     rotate_by: f64,
     marquee_mods: (bool, bool), // ドラッグ中に見えた Shift, Alt
     moving_from: Option<P>,
@@ -260,6 +262,8 @@ impl App {
             marquee: None,
             second: None,
             snap_center: true,
+            snap_inter: true,
+            snap_on: true,
             rotate_by: 90.0,
             marquee_mods: (false, false),
             moving_from: None,
@@ -642,13 +646,16 @@ impl App {
         let raw = self.to_world(rect, screen);
         let tol_mm = self.snap_px as f64 / self.zoom;
         let mut best: Option<(P, SnapKind, f64)> = None;
+        let mut near: Vec<(P, P)> = vec![];
         let mut consider = |p: P, k: SnapKind| {
             let d = p.dist(raw);
             if d <= tol_mm {
                 // 同じくらいの距離なら 端点 > 中点 > グリッド を優先
                 let rank = match k {
                     SnapKind::End | SnapKind::Center | SnapKind::Quad => 0.0,
+                    SnapKind::Inter => 0.1,
                     SnapKind::Mid => 0.3,
+                    SnapKind::On => 0.5,
                     SnapKind::Grid => 0.6,
                 };
                 let score = d + rank * tol_mm;
@@ -669,11 +676,32 @@ impl App {
                     SnapKind::End | SnapKind::Quad => self.snap_end,
                     SnapKind::Mid => self.snap_mid,
                     SnapKind::Center => self.snap_center,
-                    SnapKind::Grid => false,
+                    SnapKind::Grid | SnapKind::Inter | SnapKind::On => false,
                 };
                 if on {
                     consider(p, k);
                 }
+            }
+            // 交点と線上のために、カーソルの近くを通る線を集める（文字・寸法・引出線は除く）
+            if (self.snap_inter || self.snap_on) && !matches!(s.geom, Geom::Text { .. } | Geom::Dim { .. } | Geom::Leader { .. }) {
+                let bb = s.bbox();
+                if raw.x >= bb.min.x - tol_mm && raw.x <= bb.max.x + tol_mm && raw.y >= bb.min.y - tol_mm && raw.y <= bb.max.y + tol_mm {
+                    near.extend(s.segments().into_iter().filter(|&(a, b)| dist_to_segment(raw, a, b) <= tol_mm));
+                }
+            }
+        }
+        if self.snap_inter {
+            for (k, &(a, b)) in near.iter().enumerate() {
+                for &(c, d) in &near[k + 1..] {
+                    if let Some(x) = segment_intersection(a, b, c, d) {
+                        consider(x, SnapKind::Inter);
+                    }
+                }
+            }
+        }
+        if self.snap_on {
+            for &(a, b) in &near {
+                consider(closest_on_segment(raw, a, b), SnapKind::On);
             }
         }
         if self.snap_grid {
@@ -1756,6 +1784,8 @@ impl App {
             ui.toggle_value(&mut self.snap_end, "端点");
             ui.toggle_value(&mut self.snap_mid, "中点");
             ui.toggle_value(&mut self.snap_center, "中心");
+            ui.toggle_value(&mut self.snap_inter, "交点");
+            ui.toggle_value(&mut self.snap_on, "線上");
             ui.toggle_value(&mut self.snap_grid, "グリッド");
             ui.add(egui::DragValue::new(&mut self.grid_mm).range(1.0..=100000.0).speed(5.0).prefix("間隔 ").suffix(" mm"));
             ui.separator();

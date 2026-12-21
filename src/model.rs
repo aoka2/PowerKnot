@@ -675,9 +675,20 @@ impl Shape {
                 *p = f(*p);
             }
             Geom::Symbol { p, .. } | Geom::Opening { p, .. } => *p = f(*p),
-            Geom::Wall { a, b, .. } => {
+            Geom::Wall { a, b, cache, .. } => {
+                // 角のつながりの計算結果も一緒に動かす（シンボルの中の壁など、計算し直されないところ用）
+                let old = a.dist(*b);
                 *a = f(*a);
                 *b = f(*b);
+                if let Some(c) = cache.corners.as_mut() {
+                    *c = c.map(&f);
+                }
+                let k = if old > 1e-9 { a.dist(*b) / old } else { 1.0 };
+                if (k - 1.0).abs() > 1e-12 {
+                    for g in cache.gaps.iter_mut().chain(cache.side_gaps.iter_mut().flatten()) {
+                        *g = (g.0 * k, g.1 * k);
+                    }
+                }
             }
         }
     }
@@ -690,6 +701,15 @@ impl Shape {
     pub fn scale_about(&mut self, anchor: P, sx: f64, sy: f64) {
         if let Geom::Symbol { angle, sx: ix, sy: iy, .. } = &mut self.geom {
             scale_symbol(angle, ix, iy, sx, sy);
+        }
+        if let Geom::Wall { cache, .. } = &mut self.geom {
+            // 反転すると a→b の左右が入れ替わる
+            if sx * sy < 0.0 {
+                if let Some(c) = cache.corners.as_mut() {
+                    *c = [c[3], c[2], c[1], c[0]];
+                }
+                cache.side_gaps.swap(0, 1);
+            }
         }
         if let Geom::Opening { angle, swing, .. } = &mut self.geom {
             // 反転すると向きが逆回りになり、開く側も入れ替わる
@@ -945,6 +965,10 @@ pub enum SnapKind {
     Center,
     Quad,
     Grid,
+    /// 2本の線が交わる点
+    Inter,
+    /// 線の上（一番近い点）
+    On,
 }
 
 impl SnapKind {
@@ -955,6 +979,8 @@ impl SnapKind {
             SnapKind::Center => "中心",
             SnapKind::Quad => "四分点",
             SnapKind::Grid => "グリッド",
+            SnapKind::Inter => "交点",
+            SnapKind::On => "線上",
         }
     }
 }
@@ -991,13 +1017,33 @@ pub fn segments_cross(a: P, b: P, c: P, d: P) -> bool {
 
 /// 点と線分の距離
 pub fn dist_to_segment(p: P, a: P, b: P) -> f64 {
+    p.dist(closest_on_segment(p, a, b))
+}
+
+/// 線分 a-b の上で p に一番近い点
+pub fn closest_on_segment(p: P, a: P, b: P) -> P {
     let (dx, dy) = (b.x - a.x, b.y - a.y);
     let len2 = dx * dx + dy * dy;
     if len2 < 1e-12 {
-        return p.dist(a);
+        return a;
     }
     let t = (((p.x - a.x) * dx + (p.y - a.y) * dy) / len2).clamp(0.0, 1.0);
-    p.dist(P::new(a.x + t * dx, a.y + t * dy))
+    P::new(a.x + t * dx, a.y + t * dy)
+}
+
+/// 2本の線分の交点（交わらなければ None）
+pub fn segment_intersection(a: P, b: P, c: P, d: P) -> Option<P> {
+    let r = P::new(b.x - a.x, b.y - a.y);
+    let q = P::new(d.x - c.x, d.y - c.y);
+    let den = r.x * q.y - r.y * q.x;
+    if den.abs() < 1e-12 {
+        return None;
+    }
+    let (ex, ey) = (c.x - a.x, c.y - a.y);
+    let t = (ex * q.y - ey * q.x) / den;
+    let u = (ex * r.y - ey * r.x) / den;
+    let eps = 1e-9;
+    ((-eps..=1.0 + eps).contains(&t) && (-eps..=1.0 + eps).contains(&u)).then(|| P::new(a.x + r.x * t, a.y + r.y * t))
 }
 
 /// 表示のしかた（レイヤ・クラス共通）
@@ -1260,20 +1306,26 @@ impl Doc {
             .collect()
     }
 
-    /// 一番近い図形（距離 tol mm 以内）
+    /// 一番近い図形（距離 tol mm 以内）。
+    /// 線の近くをクリックしたらその線を選び、塗った図形や壁の「中」をクリックしたときは一番上の図形を選ぶ
     pub fn hit(&self, p: P, tol: f64) -> Option<usize> {
-        let mut best: Option<(usize, f64)> = None;
+        let mut best: Option<(usize, u8, f64)> = None;
         for (i, s) in self.shapes.iter().enumerate() {
             if !self.editable(i) {
                 continue;
             }
             let d = s.dist(p);
-            // 同じ近さなら後から描いた（上にある）図形を選ぶ。壁の上のドア・窓など
-            if d <= tol && best.map_or(true, |(_, bd)| d <= bd) {
-                best = Some((i, d));
+            if d > tol {
+                continue;
+            }
+            let edge = s.segments().iter().map(|&(a, b)| dist_to_segment(p, a, b)).fold(f64::INFINITY, f64::min);
+            // 線の近く（tier 0）を、図形の中（tier 1）より先にする。同じなら後から描いた（上にある）図形
+            let (tier, key) = if edge <= tol { (0u8, edge) } else { (1u8, 0.0) };
+            if best.map_or(true, |(_, bt, bk)| tier < bt || (tier == bt && key <= bk)) {
+                best = Some((i, tier, key));
             }
         }
-        best.map(|(i, _)| i)
+        best.map(|(i, _, _)| i)
     }
 }
 
@@ -1307,6 +1359,19 @@ mod tests {
         assert!(q.y.abs() < 1e-9);
         let q = constrain_square(a, P::new(30.0, -10.0));
         assert_eq!((q.x, q.y), (30.0, -30.0));
+    }
+
+    #[test]
+    fn line_on_filled_rect_can_be_picked() {
+        let mut rect = Shape { geom: Geom::Rect { a: P::new(0.0, 0.0), b: P::new(100.0, 100.0) }, weight: 0.25, layer: 0, class: 0, style: Style::default() };
+        rect.style.fill = FillKind::Solid;
+        let line = Shape { geom: Geom::Line { a: P::new(10.0, 50.0), b: P::new(90.0, 50.0) }, ..rect.clone() };
+        // 線を先に描いて、あとから塗った四角形をかぶせても線を選べる
+        let d = Doc { shapes: vec![Shape { style: Style::default(), ..line }, rect], ..Default::default() };
+        assert_eq!(d.hit(P::new(50.0, 51.0), 3.0), Some(0));
+        assert_eq!(d.hit(P::new(50.0, 70.0), 3.0), Some(1));
+        assert_eq!(d.hit(P::new(0.0, 50.5), 3.0), Some(1));
+        assert!(segment_intersection(P::new(0.0, 0.0), P::new(10.0, 10.0), P::new(0.0, 10.0), P::new(10.0, 0.0)).unwrap().dist(P::new(5.0, 5.0)) < 1e-9);
     }
 
     #[test]
