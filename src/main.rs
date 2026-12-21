@@ -1,6 +1,7 @@
 // PowerKnot: 2D製図ソフトの試作（画面）
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod dxf;
 mod model;
 mod nav;
 mod pdf;
@@ -426,7 +427,7 @@ impl App {
     }
 
     fn open_dialog(&mut self) {
-        let dlg = rfd::FileDialog::new().add_filter("PowerKnot 図面", &[FILE_EXT]);
+        let dlg = rfd::FileDialog::new().add_filter("PowerKnot 図面・DXF", &[FILE_EXT, "dxf", "DXF"]).add_filter("PowerKnot 図面", &[FILE_EXT]).add_filter("DXF", &["dxf", "DXF"]);
         if let Some(paths) = dlg.pick_files() {
             for p in paths {
                 self.open_path(&p);
@@ -442,6 +443,10 @@ impl App {
         }
         if let Some(j) = self.tabs.iter().position(|t| same(&t.path)) {
             self.switch_to(j);
+            return;
+        }
+        if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("dxf")) {
+            self.import_dxf(p, false); // DXF は新しいタブに読み込む
             return;
         }
         let text = match std::fs::read_to_string(p) {
@@ -1077,6 +1082,14 @@ impl App {
                     self.new_tab(Doc::sample(), None, "見本".into());
                 }
                 ui.separator();
+                if ui.button("DXFを読み込む…").on_hover_text("今の図面に、新しいデザインレイヤとして読み込みます").clicked() {
+                    if let Some(p) = rfd::FileDialog::new().add_filter("DXF", &["dxf", "DXF"]).pick_file() {
+                        self.import_dxf(&p, true);
+                    }
+                }
+                if ui.button("DXFで書き出す…").clicked() {
+                    self.export_dxf();
+                }
                 if ui.button("PDFで書き出す…").clicked() {
                     if self.in_sheet().is_some() {
                         self.export_sheet_pdf(); // シートレイヤはその用紙のまま書き出す
@@ -2228,6 +2241,56 @@ fn file_title(p: &Path) -> String {
 
 /// Ctrl（Macは⌘）＋キー。押した瞬間の修飾キーで判定する
 impl App {
+    /// DXF を読む。into_current なら今の図面に新しいデザインレイヤとして足す。そうでなければ新しいタブ
+    fn import_dxf(&mut self, p: &Path, into_current: bool) {
+        let imp = match std::fs::read(p).map_err(|e| format!("開けませんでした: {e}")).and_then(|b| dxf::import(&b)) {
+            Ok(i) => i,
+            Err(e) => {
+                self.message = Some(format!("{}: {e}", p.display()));
+                return;
+            }
+        };
+        let skipped = imp.skipped.iter().map(|(k, n)| format!("{k} {n}個")).collect::<Vec<_>>().join("、");
+        let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "DXF".into());
+        if into_current {
+            self.leave_sheet();
+            self.checkpoint();
+            let (lid, n) = self.doc.add_imported(imp, &stem);
+            self.doc.active_layer = lid;
+            self.selected.clear();
+            self.fit_all = true;
+            self.in_edit = false;
+            self.message = Some(format!(
+                "{n}個の図形を、新しいデザインレイヤ「{}」に読み込みました。DXFの画層はクラスになっています{}",
+                self.doc.layer_name(lid),
+                if skipped.is_empty() { String::new() } else { format!("\n読めなかったもの: {skipped}") }
+            ));
+        } else {
+            let mut doc = Doc::default();
+            doc.layers.clear();
+            let (lid, n) = doc.add_imported(imp, &stem);
+            doc.active_layer = lid;
+            self.new_tab(doc, None, stem);
+            self.dirty = true;
+            if !skipped.is_empty() || n == 0 {
+                self.message = Some(format!("{n}個の図形を読み込みました{}", if skipped.is_empty() { String::new() } else { format!("\n読めなかったもの: {skipped}") }));
+            }
+        }
+    }
+
+    fn export_dxf(&mut self) {
+        let name = format!("{}.dxf", self.title.trim_end_matches(&format!(".{FILE_EXT}")));
+        let mut fd = rfd::FileDialog::new().add_filter("DXF", &["dxf"]).set_file_name(name);
+        if let Some(dir) = self.path.as_ref().and_then(|p| p.parent()) {
+            fd = fd.set_directory(dir);
+        }
+        let Some(path) = fd.save_file() else { return };
+        self.message = Some(match std::fs::write(&path, dxf::export(&self.doc)) {
+            Ok(()) => format!("DXFを書き出しました（R12形式、画層＝デザインレイヤ）\n{}", path.display()),
+            Err(e) => format!("保存できませんでした: {e}"),
+        });
+    }
+
     /// PDF書き出しの設定（用紙の大きさと向き）
     fn pdf_dialog_ui(&mut self, ctx: &egui::Context) {
         let Some(dlg) = self.pdf_dialog.as_mut() else { return };
