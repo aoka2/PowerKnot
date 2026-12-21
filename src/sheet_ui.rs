@@ -50,6 +50,7 @@ impl App {
     }
 
     pub(crate) fn enter_sheet(&mut self, id: u32) {
+        self.finish_symbol_edit();
         if self.view == View::Design {
             self.saved_design_view = (self.center, self.zoom);
             self.start = None;
@@ -516,13 +517,8 @@ impl App {
                 if vis == Vis::Hide {
                     continue;
                 }
-                let gray = vis == Vis::Gray;
-                self.paint_fill(&vpainter, rect, s, gray);
-                let [r, g, b] = s.style.color;
-                let color = if gray { Color32::from_rgb(176, 184, 196) } else { Color32::from_rgb(r, g, b) };
                 // 用紙の上では線の太さも印刷と同じ見え方にする
-                let px = ((s.weight * sheet_zoom) as f32).max(0.7);
-                self.paint_shape(&vpainter, rect, s, Stroke::new(px, color));
+                self.paint_full(&vpainter, rect, s, vis, None, &|w| ((w * sheet_zoom) as f32).max(0.7), &|p| vp.vis_of(p));
             }
             self.center = sheet_center;
             self.zoom = sheet_zoom;

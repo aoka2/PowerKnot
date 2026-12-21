@@ -2,6 +2,7 @@
 //! 座標の単位は mm、Y は上向きがプラス。
 
 use crate::sheet::Sheet;
+use crate::symbol::scale_symbol;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Default, Serialize, Deserialize)]
@@ -38,6 +39,18 @@ pub enum Geom {
     Dim { a: P, b: P, p: P, dir: f64, h: f64 },
     /// 引出線。a が矢印の先、b が折れ点。文字は b の横に付く
     Leader { a: P, b: P, text: String, h: f64 },
+    /// シンボルを置いたもの。中身は Doc::symbols の id 番。
+    /// 部品の形を横 sx・縦 sy 倍してから angle 回し、p に置く（p が挿入点）
+    Symbol {
+        id: u32,
+        p: P,
+        angle: f64,
+        sx: f64,
+        sy: f64,
+        /// 中身の写し（シンボルの座標のまま）。保存はせず、読み込み時などに Doc::refresh_symbols で入れる
+        #[serde(skip)]
+        local: std::sync::Arc<Vec<Shape>>,
+    },
 }
 
 /// 文字の外形（左上、右上、右下、左下）
@@ -402,6 +415,7 @@ impl Shape {
             Geom::Text { .. } => "文字",
             Geom::Dim { .. } => "寸法",
             Geom::Leader { .. } => "引出線",
+            Geom::Symbol { .. } => "シンボル",
         }
     }
 
@@ -427,6 +441,7 @@ impl Shape {
                 let pts: Vec<P> = self.segments().into_iter().flat_map(|(a, b)| [a, b]).collect();
                 pts.iter().fold(BBox::from_points(pts[0], pts[0]), |bb, &p| bb.union(BBox::from_points(p, p)))
             }
+            Geom::Symbol { p, .. } => self.world_parts().iter().map(|s| s.bbox()).fold(BBox::from_points(*p, *p), |a, b| a.union(b)),
         }
     }
 
@@ -463,6 +478,14 @@ impl Shape {
                 let (e, _) = leader_parts(*a, *b, text, *h);
                 let c = self.text_box().unwrap();
                 vec![(*a, *b), (*b, e), (c[0], c[1]), (c[1], c[2]), (c[2], c[3]), (c[3], c[0])]
+            }
+            Geom::Symbol { p, .. } => {
+                let v: Vec<(P, P)> = self.world_parts().iter().flat_map(|s| s.segments()).collect();
+                if v.is_empty() {
+                    vec![(*p, *p)]
+                } else {
+                    v
+                }
             }
         }
     }
@@ -513,6 +536,7 @@ impl Shape {
                     self.segments().iter().map(|&(a, b)| dist_to_segment(p, a, b)).fold(f64::INFINITY, f64::min)
                 }
             }
+            Geom::Symbol { p: at, .. } => self.world_parts().iter().map(|s| s.dist(p)).fold(p.dist(*at), f64::min),
             _ => self.segments().iter().map(|&(a, b)| dist_to_segment(p, a, b)).fold(f64::INFINITY, f64::min),
         }
     }
@@ -558,6 +582,12 @@ impl Shape {
                 v.push((d.d2, SnapKind::End));
                 v.push((d.d1.mid(d.d2), SnapKind::Mid));
             }
+            Geom::Symbol { p, .. } => {
+                v.push((*p, SnapKind::Center));
+                for s in self.world_parts() {
+                    v.extend(s.snap_points());
+                }
+            }
         }
         v
     }
@@ -580,6 +610,7 @@ impl Shape {
                 *b = f(*b);
                 *p = f(*p);
             }
+            Geom::Symbol { p, .. } => *p = f(*p),
         }
     }
 
@@ -589,6 +620,9 @@ impl Shape {
 
     /// anchor を固定して横 sx 倍、縦 sy 倍（マイナスで反転）
     pub fn scale_about(&mut self, anchor: P, sx: f64, sy: f64) {
+        if let Geom::Symbol { angle, sx: ix, sy: iy, .. } = &mut self.geom {
+            scale_symbol(angle, ix, iy, sx, sy);
+        }
         self.map_points(|p| P::new(anchor.x + (p.x - anchor.x) * sx, anchor.y + (p.y - anchor.y) * sy));
         match &mut self.geom {
             Geom::Circle { r, .. } => {
@@ -648,6 +682,7 @@ impl Shape {
             Geom::Arc { start, .. } => *start += ang,
             Geom::Text { angle, .. } => *angle += ang,
             Geom::Dim { dir, .. } => *dir += ang,
+            Geom::Symbol { angle, .. } => *angle += ang,
             _ => {}
         }
     }
@@ -660,7 +695,7 @@ impl Shape {
             Geom::Poly { pts, .. } => pts.clone(),
             Geom::Circle { c, r } => vec![*c, polar(*c, *r, 0.0)],
             Geom::Arc { c, r, start, sweep } => vec![*c, polar(*c, *r, *start), polar(*c, *r, start + sweep)],
-            Geom::Text { p, .. } => vec![*p],
+            Geom::Text { p, .. } | Geom::Symbol { p, .. } => vec![*p],
             Geom::Dim { a, b, p, dir, h } => {
                 let d = dim_parts(*a, *b, *p, *dir, *h);
                 vec![*a, *b, d.d1.mid(d.d2)]
@@ -735,7 +770,7 @@ impl Shape {
                     }
                 }
             }
-            Geom::Text { p, .. } => *p = to,
+            Geom::Text { p, .. } | Geom::Symbol { p, .. } => *p = to,
             Geom::Dim { a, b, p, .. } => match k {
                 0 => *a = to,
                 1 => *b = to,
@@ -750,7 +785,7 @@ impl Shape {
             Geom::Line { a, b } => Some((b.y - a.y).atan2(b.x - a.x).to_degrees()),
             Geom::Poly { pts, closed: true } if pts.len() == 4 => Some((pts[1].y - pts[0].y).atan2(pts[1].x - pts[0].x).to_degrees()),
             Geom::Rect { .. } => Some(0.0),
-            Geom::Text { angle, .. } => Some(angle.to_degrees()),
+            Geom::Text { angle, .. } | Geom::Symbol { angle, .. } => Some(angle.to_degrees()),
             _ => None,
         }
     }
@@ -943,6 +978,8 @@ pub struct Doc {
     pub sheets: Vec<Sheet>,
     /// 工事名（図枠に書く）
     pub project: String,
+    /// シンボル（登録した部品）
+    pub symbols: Vec<crate::symbol::SymbolDef>,
 }
 
 impl Default for Doc {
@@ -956,6 +993,7 @@ impl Default for Doc {
             scale: 100.0,
             sheets: vec![],
             project: String::new(),
+            symbols: vec![],
         }
     }
 }
@@ -973,7 +1011,7 @@ pub const FILE_EXT: &str = "pkn";
 
 impl Doc {
     pub fn to_file_string(&self) -> String {
-        let f = FileV1 { format: "PowerKnot".into(), version: 4, doc: self.clone() };
+        let f = FileV1 { format: "PowerKnot".into(), version: 5, doc: self.clone() };
         serde_json::to_string_pretty(&f).expect("serialize")
     }
 
@@ -982,7 +1020,7 @@ impl Doc {
         if f.format != "PowerKnot" {
             return Err("PowerKnot のファイルではありません".into());
         }
-        if f.version > 4 {
+        if f.version > 5 {
             return Err(format!("新しい版（{}）のファイルです。アプリを更新してください", f.version));
         }
         let mut d = f.doc;
@@ -1017,6 +1055,7 @@ impl Doc {
             scale: 100.0,
             sheets: vec![],
             project: "見本邸".into(),
+            symbols: vec![],
         };
         d.shapes[0].style.dash = Dash::Chain2; // 敷地の線
         d.shapes[3].style.fill = FillKind::Solid; // 家具
@@ -1058,6 +1097,7 @@ impl Doc {
         if !(self.scale > 0.0) {
             self.scale = 100.0;
         }
+        self.refresh_symbols();
     }
 
     /// 縮尺を変える。文字と寸法の数字は紙の上での大きさを保つ
@@ -1066,13 +1106,14 @@ impl Doc {
             return;
         }
         let k = new_scale / self.scale;
-        for s in &mut self.shapes {
+        for s in self.shapes.iter_mut().chain(self.symbols.iter_mut().flat_map(|d| d.shapes.iter_mut())) {
             match &mut s.geom {
                 Geom::Text { h, .. } | Geom::Dim { h, .. } | Geom::Leader { h, .. } => *h *= k,
                 _ => {}
             }
         }
         self.scale = new_scale;
+        self.refresh_symbols();
     }
 
     pub fn layer(&self, id: u32) -> Option<&Layer> {

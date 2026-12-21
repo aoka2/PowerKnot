@@ -163,6 +163,20 @@ fn draw_text(surface: &mut Surface, ctx: &Ctx, top: P, text: &str, h: f64, angle
     surface.pop();
 }
 
+/// 見え方に合わせて描く。シンボルは中身ごとにクラスの見え方も見る
+fn draw_visible(surface: &mut Surface, ctx: &Ctx, s: &Shape, vis: Vis, part_vis: &dyn Fn(&Shape) -> Vis) {
+    if vis == Vis::Hide {
+        return;
+    }
+    if let Geom::Symbol { .. } = s.geom {
+        for (p, v) in crate::symbol::parts_with_vis(s, vis, part_vis) {
+            draw_shape(surface, ctx, &p, v == Vis::Gray);
+        }
+    } else {
+        draw_shape(surface, ctx, s, vis == Vis::Gray);
+    }
+}
+
 fn draw_shape(surface: &mut Surface, ctx: &Ctx, s: &Shape, gray: bool) {
     let gray_of = |c: [u8; 3]| if gray { [170, 170, 170] } else { c };
     let line_c = gray_of(s.style.color);
@@ -253,10 +267,7 @@ pub fn export(doc: &Doc, paper: Paper, landscape: bool, font_data: Option<Vec<u8
     let mut surface = page.surface();
     for i in doc.draw_order() {
         let s = &doc.shapes[i];
-        match doc.vis_of(s) {
-            Vis::Hide => {}
-            v => draw_shape(&mut surface, &ctx, s, v == Vis::Gray),
-        }
+        draw_visible(&mut surface, &ctx, s, doc.vis_of(s), &|p| doc.vis_of(p));
     }
     surface.finish();
     page.finish();
@@ -278,10 +289,7 @@ pub fn export_sheet(doc: &Doc, sheet: &crate::sheet::Sheet, font_data: Option<Ve
             surface.push_clip_path(&clip, &krilla::paint::FillRule::NonZero);
             for i in doc.draw_order() {
                 let s = &doc.shapes[i];
-                match vp.vis_of(s) {
-                    Vis::Hide => {}
-                    v => draw_shape(&mut surface, &ctx, s, v == Vis::Gray),
-                }
+                draw_visible(&mut surface, &ctx, s, vp.vis_of(s), &|p| vp.vis_of(p));
             }
             surface.pop();
         }

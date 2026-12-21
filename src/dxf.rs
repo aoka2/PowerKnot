@@ -192,8 +192,9 @@ pub fn export(doc: &Doc) -> Vec<u8> {
     // 図形
     w.g(0, "SECTION");
     w.g(2, "ENTITIES");
-    for i in doc.draw_order() {
-        let s = &doc.shapes[i];
+    // シンボルは中身の図形にばらして書き出す
+    let flat: Vec<Shape> = doc.draw_order().into_iter().flat_map(|i| crate::symbol::flatten(std::slice::from_ref(&doc.shapes[i]))).collect();
+    for s in &flat {
         let layer = layer_name(doc.layer_name(s.layer));
         let c = aci_of(s.style.color);
         let lt = ltype_name(s.style.dash);
@@ -256,6 +257,7 @@ pub fn export(doc: &Doc) -> Vec<u8> {
                 w.arrow(&layer, c, *a, *b, *h);
                 w.text(&layer, c, tl, text, *h, 0.0);
             }
+            Geom::Symbol { .. } => {} // flatten でばらしてある
         }
     }
     w.g(0, "ENDSEC");

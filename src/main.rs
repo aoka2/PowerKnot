@@ -7,6 +7,8 @@ mod nav;
 mod pdf;
 mod sheet;
 mod sheet_ui;
+mod symbol;
+mod symbol_ui;
 
 const CLIP_MARK: &str = "PowerKnot図形:";
 
@@ -15,6 +17,7 @@ use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 use model::*;
 use nav::*;
 use sheet_ui::*;
+use symbol_ui::*;
 use std::path::{Path, PathBuf};
 
 fn main() -> eframe::Result {
@@ -82,6 +85,8 @@ enum Tool {
     Text,
     Dim,
     Leader,
+    /// シンボルを置く（App::sym_tool のシンボル）
+    Symbol,
 }
 
 /// 寸法ツールの種類
@@ -196,6 +201,12 @@ struct App {
     delete_sheet: Option<DeleteSheet>,
     /// 線種・ハッチングの長さ（紙の上の mm）を、描いている座標の長さに直す倍率
     paint_k: f64,
+    // シンボル
+    sym_tool: Option<u32>,
+    sym_angle: f64,
+    sym_dialog: Option<SymDialog>,
+    sym_edit: Option<SymEdit>,
+    clip_symbols: Vec<symbol::SymbolDef>,
 }
 
 struct PdfDialog {
@@ -279,6 +290,11 @@ impl App {
             sheet_dialog: None,
             delete_sheet: None,
             paint_k: 100.0,
+            sym_tool: None,
+            sym_angle: 0.0,
+            sym_dialog: None,
+            sym_edit: None,
+            clip_symbols: vec![],
             nav_tab: NavTab::default(),
             name_dialog: None,
             delete_layer: None,
@@ -288,6 +304,7 @@ impl App {
     // ---------------- タブ ----------------
 
     fn take_state(&mut self) -> TabState {
+        self.finish_symbol_edit();
         self.text_edit = None;
         self.leave_sheet();
         TabState {
@@ -392,6 +409,7 @@ impl App {
 
     /// 保存できたら true
     fn save(&mut self, save_as: bool) -> bool {
+        self.finish_symbol_edit();
         let path = match (&self.path, save_as) {
             (Some(p), false) => p.clone(),
             _ => {
@@ -673,7 +691,7 @@ impl App {
                 Some(Geom::Dim { a, b: s2, p: b, dir: self.dim_dir(a, s2, b), h: self.text_h() })
             }
             Tool::Leader => Some(Geom::Leader { a, b, text: String::new(), h: self.text_h() }),
-            Tool::Select | Tool::Rotate | Tool::Text => None,
+            Tool::Select | Tool::Rotate | Tool::Text | Tool::Symbol => None,
         }
     }
 
@@ -734,6 +752,12 @@ impl App {
         let (at, buf) = match &self.doc.shapes[i].geom {
             Geom::Text { p, text, .. } => (*p, text.clone()),
             Geom::Leader { a, b, text, h } => (leader_parts(*a, *b, text, *h).1, text.clone()),
+            Geom::Symbol { id, .. } => {
+                // シンボルはダブルクリックで中身の編集へ
+                let id = *id;
+                self.enter_symbol_edit(id);
+                return;
+            }
             _ => return,
         };
         self.text_edit = Some(TextEditor { at, leader: None, target: Some(i), buf, focus: true });
@@ -864,6 +888,7 @@ impl App {
             return;
         }
         self.clipboard = self.selected.iter().map(|&i| self.doc.shapes[i].clone()).collect();
+        self.clip_symbols = self.doc.symbols_used_by(&self.clipboard);
         // 貼り付けの合図を受け取るため、OSのクリップボードにも目印を入れておく
         ctx.copy_text(format!("{CLIP_MARK}{}個", self.clipboard.len()));
     }
@@ -880,10 +905,17 @@ impl App {
         }
         self.checkpoint();
         let first = self.doc.shapes.len();
-        for s in self.clipboard.clone() {
+        // 使っているシンボルは、この図面に無ければ定義ごと持ってくる（同じ名前があればそれを使う）
+        let mut clip = self.clipboard.clone();
+        let defs = self.clip_symbols.clone();
+        self.doc.adopt_symbols(&defs, &mut clip);
+        for s in clip {
             let mut s = s;
             s.translate(offset, -offset);
             s.layer = self.doc.active_layer; // 貼り付けは作業中のレイヤへ
+            if self.doc.class(s.class).is_none() {
+                s.class = self.doc.active_class; // よその図面のクラスは、作業中のクラスにする
+            }
             self.doc.shapes.push(s);
         }
         self.selected = (first..self.doc.shapes.len()).collect();
@@ -894,9 +926,12 @@ impl App {
             return;
         }
         let keep = std::mem::take(&mut self.clipboard);
+        let keep_defs = std::mem::take(&mut self.clip_symbols);
         self.clipboard = self.selected.iter().map(|&i| self.doc.shapes[i].clone()).collect();
+        self.clip_symbols = self.doc.symbols_used_by(&self.clipboard);
         self.paste(10.0 / self.zoom); // 画面上で10pxずらす
         self.clipboard = keep;
+        self.clip_symbols = keep_defs;
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
@@ -909,6 +944,7 @@ impl App {
             || self.message.is_some()
             || self.name_dialog.is_some()
             || self.delete_layer.is_some()
+            || self.sym_dialog.is_some()
         {
             return; // 数値入力中や確認中はショートカットを効かせない
         }
@@ -1044,6 +1080,8 @@ impl App {
             if self.start.is_some() {
                 self.start = None;
                 self.second = None;
+            } else if self.tool == Tool::Symbol {
+                self.tool = Tool::Select;
             } else {
                 self.selected.clear();
             }
@@ -1094,6 +1132,7 @@ impl App {
                     if self.in_sheet().is_some() {
                         self.export_sheet_pdf(); // シートレイヤはその用紙のまま書き出す
                     } else {
+                        self.finish_symbol_edit();
                         self.pdf_dialog = Some(PdfDialog { paper: self.pdf_paper, landscape: self.pdf_landscape });
                     }
                 }
@@ -1146,6 +1185,14 @@ impl App {
                 }
                 if ui.add_enabled(some, egui::Button::new("上下反転")).clicked() {
                     self.flip_selected(false);
+                }
+                ui.separator();
+                if ui.add_enabled(some, egui::Button::new("シンボル登録…")).clicked() {
+                    self.open_symbol_dialog();
+                }
+                let has_sym = self.selected.iter().any(|&i| matches!(self.doc.shapes.get(i).map(|s| &s.geom), Some(Geom::Symbol { .. })));
+                if ui.add_enabled(has_sym, egui::Button::new("分解")).on_hover_text("シンボルを中身の図形にばらします").clicked() {
+                    self.explode_selected();
                 }
             });
             for name in ["建築", "文字", "ツール", "ウインドウ", "ヘルプ"] {
@@ -1211,6 +1258,16 @@ impl App {
             });
         }
         ui.selectable_value(&mut self.tool, Tool::Leader, "引出線   Alt+1");
+        ui.add_space(8.0);
+        ui.strong("部品");
+        ui.add_space(4.0);
+        let can = !self.doc.symbols.is_empty();
+        if ui.add_enabled(can, egui::Button::selectable(self.tool == Tool::Symbol, "シンボルを置く")).on_hover_text("リソース（右下）で置くシンボルを選びます").clicked() {
+            if self.sym_tool.and_then(|id| self.doc.symbol(id)).is_none() {
+                self.sym_tool = self.doc.symbols.first().map(|d| d.id);
+            }
+            self.tool = Tool::Symbol;
+        }
         if before != self.tool {
             self.start = None;
             self.second = None;
@@ -1241,6 +1298,22 @@ impl App {
         self.assign_combos(ui);
         if self.selected.is_empty() {
             return;
+        }
+        if let (1, Geom::Symbol { id, .. }) = (self.selected.len(), &self.doc.shapes[self.selected[0]].geom) {
+            let id = *id;
+            let name = self.doc.symbol(id).map_or("?".to_owned(), |d| d.name.clone());
+            ui.horizontal(|ui| {
+                ui.label(format!("シンボル「{name}」"));
+                if ui.small_button("中身を編集").clicked() {
+                    self.enter_symbol_edit(id);
+                }
+                if ui.small_button("分解").on_hover_text("中身の図形にばらします").clicked() {
+                    self.explode_selected();
+                }
+            });
+            if self.selected.is_empty() {
+                return;
+            }
         }
         let first = &self.doc.shapes[self.selected[0]];
 
@@ -1635,17 +1708,9 @@ impl App {
                 continue;
             }
             let sel = self.selected.contains(&i);
-            self.paint_fill(&painter, rect, s, vis == Vis::Gray);
-            let [r, g, b] = s.style.color;
-            let color = if sel {
-                Color32::from_rgb(29, 78, 216)
-            } else if vis == Vis::Gray {
-                Color32::from_rgb(176, 184, 196)
-            } else {
-                Color32::from_rgb(r, g, b)
-            };
-            let px = ((s.weight * 4.0) as f32).max(1.0);
-            self.paint_shape(&painter, rect, s, Stroke::new(px, color));
+            let blue = Color32::from_rgb(29, 78, 216);
+            self.paint_full(&painter, rect, s, vis, sel.then_some(blue), &|w| ((w * 4.0) as f32).max(1.0), &|p| self.doc.vis_of(p));
+            let color = blue;
             if sel {
                 if self.selected.len() == 1 && self.tool == Tool::Select {
                     // 1つだけ選んでいるときは形を変えるつまみ（白い四角）
@@ -1661,6 +1726,10 @@ impl App {
                     }
                 }
             }
+        }
+
+        if self.sym_edit.is_some() {
+            self.paint_insertion_mark(&painter, rect);
         }
 
         // カーソルとスナップ
@@ -1710,6 +1779,11 @@ impl App {
         if let (Some(h), Some(sn)) = (hover, snap.as_ref()) {
             if !pan_mode {
                 match self.tool {
+                    Tool::Symbol => {
+                        if pressed {
+                            self.place_symbol(sn.p);
+                        }
+                    }
                     Tool::Text => {
                         if pressed {
                             self.text_edit = Some(TextEditor { at: sn.p, leader: None, target: None, buf: String::new(), focus: true });
@@ -1891,6 +1965,12 @@ impl App {
                 painter.text(h + Vec2::new(16.0, 16.0), Align2::LEFT_TOP, txt, FontId::proportional(13.0), Color32::from_rgb(194, 65, 12));
             }
 
+            // 置く前のシンボル
+            if self.tool == Tool::Symbol {
+                if let Some(g) = self.symbol_ghost(sn.p) {
+                    self.paint_shape(&painter, rect, &g, Stroke::new(1.0, Color32::from_rgba_unmultiplied(29, 78, 216, 150)));
+                }
+            }
             // スナップの印
             if let Some(k) = sn.kind {
                 let sp = self.to_screen(rect, sn.p);
@@ -1968,6 +2048,7 @@ impl App {
             (Tool::Dim, true) => "2点目、寸法線を置く所の順にクリック。Escで取り消し",
             (Tool::Leader, false) => "クリックで矢印の先 → 文字を置く所。そのあと文字を打つ",
             (Tool::Leader, true) => "文字を置く所をクリック。Escで取り消し",
+            (Tool::Symbol, _) => "クリックでシンボルを置く（挿入点がカーソルの位置）。角度はリソースの欄で。Escで選択ツールへ",
             (Tool::Select, _) => "クリックで選択（Shiftで追加）。白いつまみのドラッグで点を動かす、文字はダブルクリックで直す。何もない所からドラッグで範囲選択。図形のドラッグで移動。Deleteで削除",
             (_, false) => "クリックで始点。ホイールで拡大縮小、中ボタンかスペース＋ドラッグで移動",
             (_, true) => "クリックで終点。Shiftで垂直・水平・斜め（四角形は正方形）。Escで取り消し",
@@ -1979,10 +2060,36 @@ impl App {
         }
     }
 
+    /// 図形を塗りから線まで、図形の色で描く。シンボルは中身を1つずつ描く。
+    /// over は選んでいるときなどの線の色、px_of は線の太さ（mm）から画面の太さ
+    /// vis は図形の見え方、part_vis はシンボルの中身のクラスの見え方
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn paint_full(&self, painter: &egui::Painter, rect: Rect, s: &Shape, vis: Vis, over: Option<Color32>, px_of: &dyn Fn(f64) -> f32, part_vis: &dyn Fn(&Shape) -> Vis) {
+        if vis == Vis::Hide {
+            return;
+        }
+        if let Geom::Symbol { .. } = s.geom {
+            for (p, v) in symbol::parts_with_vis(s, vis, part_vis) {
+                self.paint_full(painter, rect, &p, v, over, px_of, part_vis);
+            }
+            return;
+        }
+        let gray = vis == Vis::Gray;
+        self.paint_fill(painter, rect, s, gray);
+        let [r, g, b] = s.style.color;
+        let color = over.unwrap_or(if gray { Color32::from_rgb(176, 184, 196) } else { Color32::from_rgb(r, g, b) });
+        self.paint_shape(painter, rect, s, Stroke::new(px_of(s.weight), color));
+    }
+
     /// 図形を1つ描く。円と円弧は拡大しても角ばらないように画面の大きさに合わせて細かく描く
     fn paint_shape(&self, painter: &egui::Painter, rect: Rect, s: &Shape, stroke: Stroke) {
         let seg = |a: P, b: P| painter.line_segment([self.to_screen(rect, a), self.to_screen(rect, b)], stroke);
         match &s.geom {
+            Geom::Symbol { .. } => {
+                for p in symbol::flatten(std::slice::from_ref(s)) {
+                    self.paint_shape(painter, rect, &p, stroke);
+                }
+            }
             Geom::Text { p, text, h, angle } => {
                 self.paint_text(painter, rect, *p, text, *h, *angle, stroke.color, false);
             }
@@ -2233,6 +2340,18 @@ impl App {
         painter.line_segment([o - Vec2::new(12.0, 0.0), o + Vec2::new(12.0, 0.0)], c);
         painter.line_segment([o - Vec2::new(0.0, 12.0), o + Vec2::new(0.0, 12.0)], c);
     }
+
+    /// シンボルの編集中は挿入点（原点）を図形の上にはっきり見せる
+    fn paint_insertion_mark(&self, painter: &egui::Painter, rect: Rect) {
+        let o = self.to_screen(rect, P::new(0.0, 0.0));
+        {
+            let st = Stroke::new(2.0, Color32::from_rgb(234, 88, 12));
+            painter.line_segment([o - Vec2::new(20.0, 0.0), o + Vec2::new(20.0, 0.0)], st);
+            painter.line_segment([o - Vec2::new(0.0, 20.0), o + Vec2::new(0.0, 20.0)], st);
+            painter.circle_stroke(o, 6.0, st);
+            painter.text(o + Vec2::new(8.0, 8.0), Align2::LEFT_TOP, "挿入点", FontId::proportional(12.0), st.color);
+        }
+    }
 }
 
 fn file_title(p: &Path) -> String {
@@ -2243,6 +2362,7 @@ fn file_title(p: &Path) -> String {
 impl App {
     /// DXF を読む。into_current なら今の図面に新しいデザインレイヤとして足す。そうでなければ新しいタブ
     fn import_dxf(&mut self, p: &Path, into_current: bool) {
+        self.finish_symbol_edit();
         let imp = match std::fs::read(p).map_err(|e| format!("開けませんでした: {e}")).and_then(|b| dxf::import(&b)) {
             Ok(i) => i,
             Err(e) => {
@@ -2279,6 +2399,7 @@ impl App {
     }
 
     fn export_dxf(&mut self) {
+        self.finish_symbol_edit();
         let name = format!("{}.dxf", self.title.trim_end_matches(&format!(".{FILE_EXT}")));
         let mut fd = rfd::FileDialog::new().add_filter("DXF", &["dxf"]).set_file_name(name);
         if let Some(dir) = self.path.as_ref().and_then(|p| p.parent()) {
@@ -2417,6 +2538,9 @@ impl eframe::App for App {
             }
         });
         egui::Panel::top("tabs").show(ui, |ui| self.tab_bar(ui));
+        if self.sym_edit.is_some() {
+            egui::Panel::top("symedit").show(ui, |ui| self.symbol_edit_bar(ui));
+        }
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
         let in_sheet = self.in_sheet().is_some();
         egui::Panel::left("tools").exact_size(140.0).show(ui, |ui| {
@@ -2444,6 +2568,9 @@ impl eframe::App for App {
                 ui.add_space(10.0);
                 ui.separator();
                 self.nav_palette(ui);
+                ui.add_space(10.0);
+                ui.separator();
+                self.resource_palette(ui);
             });
         });
         egui::CentralPanel::no_frame().show(ui, |ui| {
@@ -2457,5 +2584,6 @@ impl eframe::App for App {
         self.nav_dialogs(&ctx);
         self.pdf_dialog_ui(&ctx);
         self.sheet_dialogs(&ctx);
+        self.symbol_dialogs(&ctx);
     }
 }
