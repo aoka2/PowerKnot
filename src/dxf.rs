@@ -257,7 +257,7 @@ pub fn export(doc: &Doc) -> Vec<u8> {
                 w.arrow(&layer, c, *a, *b, *h);
                 w.text(&layer, c, tl, text, *h, 0.0);
             }
-            Geom::Symbol { .. } => {} // flatten でばらしてある
+            Geom::Symbol { .. } | Geom::Wall { .. } | Geom::Opening { .. } => {} // flatten でばらしてある
         }
     }
     w.g(0, "ENDSEC");

@@ -1,6 +1,8 @@
 // PowerKnot: 2D製図ソフトの試作（画面）
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod arch;
+mod arch_ui;
 mod dxf;
 mod model;
 mod nav;
@@ -87,6 +89,10 @@ enum Tool {
     Leader,
     /// シンボルを置く（App::sym_tool のシンボル）
     Symbol,
+    /// 壁（クリックで続けて描く）
+    Wall,
+    /// ドア・窓（App::open_kind）
+    Opening,
 }
 
 /// 寸法ツールの種類
@@ -207,6 +213,12 @@ struct App {
     sym_dialog: Option<SymDialog>,
     sym_edit: Option<SymEdit>,
     clip_symbols: Vec<symbol::SymbolDef>,
+    // 壁・ドア・窓
+    wall_t: f64,
+    wall_fill: bool,
+    open_kind: arch::OpeningKind,
+    open_w: f64,
+    open_hinge: bool,
 }
 
 struct PdfDialog {
@@ -295,6 +307,11 @@ impl App {
             sym_dialog: None,
             sym_edit: None,
             clip_symbols: vec![],
+            wall_t: 150.0,
+            wall_fill: true,
+            open_kind: arch::OpeningKind::Door,
+            open_w: 800.0,
+            open_hinge: false,
             nav_tab: NavTab::default(),
             name_dialog: None,
             delete_layer: None,
@@ -691,7 +708,8 @@ impl App {
                 Some(Geom::Dim { a, b: s2, p: b, dir: self.dim_dir(a, s2, b), h: self.text_h() })
             }
             Tool::Leader => Some(Geom::Leader { a, b, text: String::new(), h: self.text_h() }),
-            Tool::Select | Tool::Rotate | Tool::Text | Tool::Symbol => None,
+            Tool::Wall => Some(Geom::Wall { a, b, t: self.wall_t, cache: Default::default() }),
+            Tool::Select | Tool::Rotate | Tool::Text | Tool::Symbol | Tool::Opening => None,
         }
     }
 
@@ -794,9 +812,19 @@ impl App {
         }
         let Some(geom) = self.make_geom(a, second, b) else { return };
         let weight = if self.tool == Tool::Dim { self.new_weight.min(0.13) } else { self.new_weight };
+        let mut style = self.new_style;
+        if self.tool == Tool::Wall && self.wall_fill {
+            style.fill = FillKind::Solid;
+            style.fill_color = [200, 200, 200];
+        }
         self.checkpoint();
-        self.doc.shapes.push(Shape { geom, weight, layer: self.doc.active_layer, class: self.doc.active_class, style: self.new_style });
+        self.doc.shapes.push(Shape { geom, weight, layer: self.doc.active_layer, class: self.doc.active_class, style });
         self.selected = vec![self.doc.shapes.len() - 1];
+        if self.tool == Tool::Wall {
+            // 壁は続けて描く（ダブルクリックか Esc で終わり）
+            self.start = Some(b);
+            self.press_screen = None;
+        }
     }
 
     fn selection_bbox(&self) -> Option<BBox> {
@@ -951,14 +979,28 @@ impl App {
         let in_sheet = self.in_sheet().is_some();
         let before = self.tool;
         // 道具のキー。修飾キーは押した瞬間のものを見る（Alt+1 を取りこぼさないように）
+        let mut pick_opening: Option<bool> = None;
+        let mut sym_key = false;
         ctx.input(|i| {
             for e in &i.events {
                 let egui::Event::Key { key, pressed: true, modifiers, .. } = e else { continue };
                 if modifiers.command || in_sheet {
                     continue;
                 }
+                if modifiers.alt && modifiers.shift {
+                    match key {
+                        egui::Key::D => pick_opening = Some(false),
+                        egui::Key::W => pick_opening = Some(true),
+                        _ => {}
+                    }
+                    continue;
+                }
                 let t = match (key, modifiers.alt) {
                     (egui::Key::Num1, true) => Tool::Leader,
+                    (egui::Key::Num0, true) => {
+                        sym_key = true;
+                        continue;
+                    }
                     (_, true) => continue,
                     (egui::Key::Num1, _) => Tool::Text,
                     (egui::Key::N, _) => Tool::Dim,
@@ -967,11 +1009,21 @@ impl App {
                     (egui::Key::Num4, _) => Tool::Rect,
                     (egui::Key::Num6, _) => Tool::Circle,
                     (egui::Key::Num3, _) => Tool::Arc,
+                    (egui::Key::Num9, _) => Tool::Wall,
                     _ => continue,
                 };
                 self.tool = t;
             }
         });
+        if let Some(window) = pick_opening {
+            self.pick_opening_tool(window);
+        }
+        if sym_key && !self.doc.symbols.is_empty() {
+            if self.sym_tool.and_then(|id| self.doc.symbol(id)).is_none() {
+                self.sym_tool = self.doc.symbols.first().map(|d| d.id);
+            }
+            self.tool = Tool::Symbol;
+        }
         if before != self.tool {
             self.start = None;
             self.second = None;
@@ -1195,7 +1247,19 @@ impl App {
                     self.explode_selected();
                 }
             });
-            for name in ["建築", "文字", "ツール", "ウインドウ", "ヘルプ"] {
+            ui.menu_button("建築", |ui| {
+                if ui.add(egui::Button::new("壁").shortcut_text("9")).clicked() {
+                    self.tool = Tool::Wall;
+                    self.start = None;
+                }
+                if ui.add(egui::Button::new("ドア").shortcut_text("Alt+Shift+D")).clicked() {
+                    self.pick_opening_tool(false);
+                }
+                if ui.add(egui::Button::new("窓").shortcut_text("Alt+Shift+W")).clicked() {
+                    self.pick_opening_tool(true);
+                }
+            });
+            for name in ["文字", "ツール", "ウインドウ", "ヘルプ"] {
                 ui.add_enabled(false, egui::Button::new(name));
             }
         });
@@ -1258,6 +1322,52 @@ impl App {
             });
         }
         ui.selectable_value(&mut self.tool, Tool::Leader, "引出線   Alt+1");
+        ui.add_space(8.0);
+        ui.strong("建築");
+        ui.add_space(4.0);
+        ui.selectable_value(&mut self.tool, Tool::Wall, "壁            9");
+        if self.tool == Tool::Wall {
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                ui.label("厚さ");
+                ui.add(egui::DragValue::new(&mut self.wall_t).speed(5.0).range(10.0..=2000.0).suffix(" mm"));
+            });
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                ui.checkbox(&mut self.wall_fill, "灰色で塗る");
+            });
+        }
+        let is_door = self.tool == Tool::Opening && !self.open_kind.is_window();
+        let is_win = self.tool == Tool::Opening && self.open_kind.is_window();
+        if ui.add(egui::Button::selectable(is_door, "ドア   Alt+Shift+D")).clicked() {
+            self.pick_opening_tool(false);
+        }
+        if ui.add(egui::Button::selectable(is_win, "窓     Alt+Shift+W")).clicked() {
+            self.pick_opening_tool(true);
+        }
+        if self.tool == Tool::Opening {
+            let win = self.open_kind.is_window();
+            for k in arch::OpeningKind::ALL.into_iter().filter(|k| k.is_window() == win) {
+                ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    if ui.selectable_label(self.open_kind == k, k.label()).clicked() && self.open_kind != k {
+                        self.open_kind = k;
+                        self.open_w = k.default_width();
+                    }
+                });
+            }
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                ui.label("幅");
+                ui.add(egui::DragValue::new(&mut self.open_w).speed(10.0).range(100.0..=10000.0).suffix(" mm"));
+            });
+            if !win {
+                ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    ui.checkbox(&mut self.open_hinge, "吊元を右に");
+                });
+            }
+        }
         ui.add_space(8.0);
         ui.strong("部品");
         ui.add_space(4.0);
@@ -1336,9 +1446,15 @@ impl App {
             .selected
             .iter()
             .all(|&i| matches!(self.doc.shapes[i].geom, Geom::Text { .. } | Geom::Dim { .. } | Geom::Leader { .. }));
+        let only_arch = self.selected.iter().all(|&i| matches!(self.doc.shapes[i].geom, Geom::Wall { .. } | Geom::Opening { .. }));
         let mut size_changed = false;
         if only_ann {
             self.annotation_info(ui);
+        } else if only_arch {
+            self.arch_info(ui);
+            if self.selected.is_empty() {
+                return;
+            }
         } else {
             ui.separator();
             ui.strong("大きさ");
@@ -1789,7 +1905,15 @@ impl App {
                             self.text_edit = Some(TextEditor { at: sn.p, leader: None, target: None, buf: String::new(), focus: true });
                         }
                     }
-                    Tool::Line | Tool::Rect | Tool::Circle | Tool::Arc | Tool::Rotate | Tool::Dim | Tool::Leader => {
+                    Tool::Opening => {
+                        if pressed {
+                            let s = self.opening_at(sn.p);
+                            self.checkpoint();
+                            self.doc.shapes.push(s);
+                            self.selected = vec![self.doc.shapes.len() - 1];
+                        }
+                    }
+                    Tool::Line | Tool::Rect | Tool::Circle | Tool::Arc | Tool::Rotate | Tool::Dim | Tool::Leader | Tool::Wall => {
                         if pressed {
                             if self.tool == Tool::Rotate && self.start.is_none() && self.selected.is_empty() {
                                 self.message = Some("先に回す図形を選んでください（選択ツール X）".into());
@@ -1880,6 +2004,7 @@ impl App {
                     if cur.is_some_and(|c| c.dist(sn.p) > 1e-9) {
                         self.checkpoint();
                         self.doc.shapes[i].move_handle(k, sn.p);
+                        self.settle_openings(&[i]);
                     }
                 }
             }
@@ -1891,6 +2016,10 @@ impl App {
                         self.checkpoint();
                         for &i in &self.selected {
                             self.doc.shapes[i].translate(dx, dy);
+                        }
+                        if self.selected.len() == 1 {
+                            let sel = self.selected.clone();
+                            self.settle_openings(&sel);
                         }
                         self.moving_from = Some(sn.p);
                     }
@@ -1965,6 +2094,11 @@ impl App {
                 painter.text(h + Vec2::new(16.0, 16.0), Align2::LEFT_TOP, txt, FontId::proportional(13.0), Color32::from_rgb(194, 65, 12));
             }
 
+            // 置く前のドア・窓
+            if self.tool == Tool::Opening {
+                let g = self.opening_at(sn.p);
+                self.paint_shape(&painter, rect, &g, Stroke::new(1.0, Color32::from_rgba_unmultiplied(29, 78, 216, 170)));
+            }
             // 置く前のシンボル
             if self.tool == Tool::Symbol {
                 if let Some(g) = self.symbol_ghost(sn.p) {
@@ -2048,6 +2182,9 @@ impl App {
             (Tool::Dim, true) => "2点目、寸法線を置く所の順にクリック。Escで取り消し",
             (Tool::Leader, false) => "クリックで矢印の先 → 文字を置く所。そのあと文字を打つ",
             (Tool::Leader, true) => "文字を置く所をクリック。Escで取り消し",
+            (Tool::Wall, false) => "クリックで壁の始点。続けてクリックすると壁がつながる。ダブルクリックかEscで終わり",
+            (Tool::Wall, true) => "クリックで次の点（続けて描ける）。Shiftで角度を固定。ダブルクリックかEscで終わり",
+            (Tool::Opening, _) => "壁の上をクリックすると、壁を切り欠いて置く。カーソルのある側に開く。種類と幅は左の欄で",
             (Tool::Symbol, _) => "クリックでシンボルを置く（挿入点がカーソルの位置）。角度はリソースの欄で。Escで選択ツールへ",
             (Tool::Select, _) => "クリックで選択（Shiftで追加）。白いつまみのドラッグで点を動かす、文字はダブルクリックで直す。何もない所からドラッグで範囲選択。図形のドラッグで移動。Deleteで削除",
             (_, false) => "クリックで始点。ホイールで拡大縮小、中ボタンかスペース＋ドラッグで移動",
@@ -2068,7 +2205,7 @@ impl App {
         if vis == Vis::Hide {
             return;
         }
-        if let Geom::Symbol { .. } = s.geom {
+        if s.geom.is_compound() {
             for (p, v) in symbol::parts_with_vis(s, vis, part_vis) {
                 self.paint_full(painter, rect, &p, v, over, px_of, part_vis);
             }
@@ -2085,7 +2222,7 @@ impl App {
     fn paint_shape(&self, painter: &egui::Painter, rect: Rect, s: &Shape, stroke: Stroke) {
         let seg = |a: P, b: P| painter.line_segment([self.to_screen(rect, a), self.to_screen(rect, b)], stroke);
         match &s.geom {
-            Geom::Symbol { .. } => {
+            Geom::Symbol { .. } | Geom::Wall { .. } | Geom::Opening { .. } => {
                 for p in symbol::flatten(std::slice::from_ref(s)) {
                     self.paint_shape(painter, rect, &p, stroke);
                 }
@@ -2512,6 +2649,8 @@ impl eframe::App for App {
             self.in_edit = false;
         }
         self.handle_keys(&ctx);
+        // 壁のつながりとドア・窓の切り欠き（図形が動いたら毎回変わるので、描く前に計算し直す）
+        self.doc.refresh_arch();
 
         // ファイルをウインドウに落とすと開く
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());

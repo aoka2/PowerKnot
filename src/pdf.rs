@@ -168,7 +168,7 @@ fn draw_visible(surface: &mut Surface, ctx: &Ctx, s: &Shape, vis: Vis, part_vis:
     if vis == Vis::Hide {
         return;
     }
-    if let Geom::Symbol { .. } = s.geom {
+    if s.geom.is_compound() {
         for (p, v) in crate::symbol::parts_with_vis(s, vis, part_vis) {
             draw_shape(surface, ctx, &p, v == Vis::Gray);
         }

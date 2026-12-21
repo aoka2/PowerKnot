@@ -19,9 +19,14 @@ pub struct SymbolDef {
 const MAX_DEPTH: usize = 8;
 
 impl Shape {
-    /// シンボルの中身を、置いた位置・向き・倍率に合わせた形（シンボル以外は空）
+    /// シンボル・壁・ドア・窓の中身を、置いた位置に合わせた形（それ以外は空）
     pub fn world_parts(&self) -> Vec<Shape> {
-        let Geom::Symbol { p, angle, sx, sy, local, .. } = &self.geom else { return vec![] };
+        let (p, angle, sx, sy, local) = match &self.geom {
+            Geom::Symbol { p, angle, sx, sy, local, .. } => (p, angle, sx, sy, local),
+            Geom::Wall { .. } => return crate::arch::wall_parts(self),
+            Geom::Opening { .. } => return crate::arch::opening_parts(self),
+            _ => return vec![],
+        };
         let o = P::new(0.0, 0.0);
         local
             .iter()
@@ -244,7 +249,7 @@ pub fn parts_with_vis(s: &Shape, vis: Vis, part_vis: &dyn Fn(&Shape) -> Vis) -> 
 /// 入れ子のシンボルも中身の図形にばらす（DXFやPDFで使う）
 pub fn flatten(shapes: &[Shape]) -> Vec<Shape> {
     fn go(s: &Shape, depth: usize, out: &mut Vec<Shape>) {
-        if matches!(s.geom, Geom::Symbol { .. }) {
+        if s.geom.is_compound() {
             if depth < MAX_DEPTH {
                 for p in explode_one(s) {
                     go(&p, depth + 1, out);

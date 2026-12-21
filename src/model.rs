@@ -51,6 +51,34 @@ pub enum Geom {
         #[serde(skip)]
         local: std::sync::Arc<Vec<Shape>>,
     },
+    /// 壁。中心線 a→b、厚さ t（mm）
+    Wall {
+        a: P,
+        b: P,
+        t: f64,
+        #[serde(skip)]
+        cache: crate::arch::WallCache,
+    },
+    /// ドア・窓。p は壁の中心線の上の真ん中、angle は壁の向き、w は幅、t は壁の厚さ（置いた壁に合わせる）。
+    /// hinge で吊元（開く軸）を左右反転、swing で開く側を反転
+    Opening {
+        p: P,
+        angle: f64,
+        w: f64,
+        t: f64,
+        kind: crate::arch::OpeningKind,
+        #[serde(default)]
+        hinge: bool,
+        #[serde(default)]
+        swing: bool,
+    },
+}
+
+impl Geom {
+    /// いくつかの図形からできている図形（シンボル、壁、ドア・窓）。中身は Shape::world_parts
+    pub fn is_compound(&self) -> bool {
+        matches!(self, Geom::Symbol { .. } | Geom::Wall { .. } | Geom::Opening { .. })
+    }
 }
 
 /// 文字の外形（左上、右上、右下、左下）
@@ -416,6 +444,8 @@ impl Shape {
             Geom::Dim { .. } => "寸法",
             Geom::Leader { .. } => "引出線",
             Geom::Symbol { .. } => "シンボル",
+            Geom::Wall { .. } => "壁",
+            Geom::Opening { kind, .. } => kind.label(),
         }
     }
 
@@ -441,7 +471,11 @@ impl Shape {
                 let pts: Vec<P> = self.segments().into_iter().flat_map(|(a, b)| [a, b]).collect();
                 pts.iter().fold(BBox::from_points(pts[0], pts[0]), |bb, &p| bb.union(BBox::from_points(p, p)))
             }
-            Geom::Symbol { p, .. } => self.world_parts().iter().map(|s| s.bbox()).fold(BBox::from_points(*p, *p), |a, b| a.union(b)),
+            Geom::Symbol { p, .. } | Geom::Opening { p, .. } => self.world_parts().iter().map(|s| s.bbox()).fold(BBox::from_points(*p, *p), |a, b| a.union(b)),
+            Geom::Wall { a, b, t, .. } => {
+                let c = crate::arch::plain_corners(*a, *b, *t);
+                self.world_parts().iter().map(|s| s.bbox()).fold(BBox::from_points(c[0], c[2]).union(BBox::from_points(c[1], c[3])), |x, y| x.union(y))
+            }
         }
     }
 
@@ -479,7 +513,7 @@ impl Shape {
                 let c = self.text_box().unwrap();
                 vec![(*a, *b), (*b, e), (c[0], c[1]), (c[1], c[2]), (c[2], c[3]), (c[3], c[0])]
             }
-            Geom::Symbol { p, .. } => {
+            Geom::Symbol { p, .. } | Geom::Opening { p, .. } | Geom::Wall { a: p, .. } => {
                 let v: Vec<(P, P)> = self.world_parts().iter().flat_map(|s| s.segments()).collect();
                 if v.is_empty() {
                     vec![(*p, *p)]
@@ -537,6 +571,21 @@ impl Shape {
                 }
             }
             Geom::Symbol { p: at, .. } => self.world_parts().iter().map(|s| s.dist(p)).fold(p.dist(*at), f64::min),
+            Geom::Wall { a, b, t, cache } => {
+                let c = cache.corners.unwrap_or_else(|| crate::arch::plain_corners(*a, *b, *t));
+                if point_in_poly(p, &c) {
+                    0.0
+                } else {
+                    self.world_parts().iter().map(|s| s.dist(p)).fold(f64::INFINITY, f64::min)
+                }
+            }
+            Geom::Opening { p: at, angle, w, t, .. } => {
+                if point_in_poly(p, &crate::arch::opening_box(*at, *angle, *w, t.max(1.0))) {
+                    0.0
+                } else {
+                    self.world_parts().iter().map(|s| s.dist(p)).fold(p.dist(*at), f64::min)
+                }
+            }
             _ => self.segments().iter().map(|&(a, b)| dist_to_segment(p, a, b)).fold(f64::INFINITY, f64::min),
         }
     }
@@ -588,6 +637,21 @@ impl Shape {
                     v.extend(s.snap_points());
                 }
             }
+            Geom::Wall { a, b, t, cache } => {
+                // 中心線の端と真ん中、面の角
+                v.push((*a, SnapKind::End));
+                v.push((*b, SnapKind::End));
+                v.push((a.mid(*b), SnapKind::Mid));
+                for c in cache.corners.unwrap_or_else(|| crate::arch::plain_corners(*a, *b, *t)) {
+                    v.push((c, SnapKind::End));
+                }
+            }
+            Geom::Opening { p, angle, w, .. } => {
+                let u = P::new(angle.cos() * w / 2.0, angle.sin() * w / 2.0);
+                v.push((*p, SnapKind::Center));
+                v.push((P::new(p.x - u.x, p.y - u.y), SnapKind::End));
+                v.push((P::new(p.x + u.x, p.y + u.y), SnapKind::End));
+            }
         }
         v
     }
@@ -610,7 +674,11 @@ impl Shape {
                 *b = f(*b);
                 *p = f(*p);
             }
-            Geom::Symbol { p, .. } => *p = f(*p),
+            Geom::Symbol { p, .. } | Geom::Opening { p, .. } => *p = f(*p),
+            Geom::Wall { a, b, .. } => {
+                *a = f(*a);
+                *b = f(*b);
+            }
         }
     }
 
@@ -622,6 +690,17 @@ impl Shape {
     pub fn scale_about(&mut self, anchor: P, sx: f64, sy: f64) {
         if let Geom::Symbol { angle, sx: ix, sy: iy, .. } = &mut self.geom {
             scale_symbol(angle, ix, iy, sx, sy);
+        }
+        if let Geom::Opening { angle, swing, .. } = &mut self.geom {
+            // 反転すると向きが逆回りになり、開く側も入れ替わる
+            if sx < 0.0 {
+                *angle = std::f64::consts::PI - *angle;
+                *swing = !*swing;
+            }
+            if sy < 0.0 {
+                *angle = -*angle;
+                *swing = !*swing;
+            }
         }
         self.map_points(|p| P::new(anchor.x + (p.x - anchor.x) * sx, anchor.y + (p.y - anchor.y) * sy));
         match &mut self.geom {
@@ -682,7 +761,7 @@ impl Shape {
             Geom::Arc { start, .. } => *start += ang,
             Geom::Text { angle, .. } => *angle += ang,
             Geom::Dim { dir, .. } => *dir += ang,
-            Geom::Symbol { angle, .. } => *angle += ang,
+            Geom::Symbol { angle, .. } | Geom::Opening { angle, .. } => *angle += ang,
             _ => {}
         }
     }
@@ -695,7 +774,8 @@ impl Shape {
             Geom::Poly { pts, .. } => pts.clone(),
             Geom::Circle { c, r } => vec![*c, polar(*c, *r, 0.0)],
             Geom::Arc { c, r, start, sweep } => vec![*c, polar(*c, *r, *start), polar(*c, *r, start + sweep)],
-            Geom::Text { p, .. } | Geom::Symbol { p, .. } => vec![*p],
+            Geom::Text { p, .. } | Geom::Symbol { p, .. } | Geom::Opening { p, .. } => vec![*p],
+            Geom::Wall { a, b, .. } => vec![*a, *b],
             Geom::Dim { a, b, p, dir, h } => {
                 let d = dim_parts(*a, *b, *p, *dir, *h);
                 vec![*a, *b, d.d1.mid(d.d2)]
@@ -707,7 +787,7 @@ impl Shape {
     pub fn handle_anchor(&self, k: usize) -> Option<P> {
         let hs = self.handles();
         match &self.geom {
-            Geom::Line { .. } | Geom::Leader { .. } => Some(hs[1 - k]),
+            Geom::Line { .. } | Geom::Leader { .. } | Geom::Wall { .. } => Some(hs[1 - k]),
             Geom::Rect { .. } => Some(hs[(k + 2) % 4]),
             Geom::Poly { pts, closed } => {
                 let n = pts.len();
@@ -728,7 +808,7 @@ impl Shape {
     /// つまみ k を to へ動かして形を変える
     pub fn move_handle(&mut self, k: usize, to: P) {
         match &mut self.geom {
-            Geom::Line { a, b } | Geom::Leader { a, b, .. } => {
+            Geom::Line { a, b } | Geom::Leader { a, b, .. } | Geom::Wall { a, b, .. } => {
                 if k == 0 {
                     *a = to;
                 } else {
@@ -770,7 +850,7 @@ impl Shape {
                     }
                 }
             }
-            Geom::Text { p, .. } | Geom::Symbol { p, .. } => *p = to,
+            Geom::Text { p, .. } | Geom::Symbol { p, .. } | Geom::Opening { p, .. } => *p = to,
             Geom::Dim { a, b, p, .. } => match k {
                 0 => *a = to,
                 1 => *b = to,
@@ -785,7 +865,8 @@ impl Shape {
             Geom::Line { a, b } => Some((b.y - a.y).atan2(b.x - a.x).to_degrees()),
             Geom::Poly { pts, closed: true } if pts.len() == 4 => Some((pts[1].y - pts[0].y).atan2(pts[1].x - pts[0].x).to_degrees()),
             Geom::Rect { .. } => Some(0.0),
-            Geom::Text { angle, .. } | Geom::Symbol { angle, .. } => Some(angle.to_degrees()),
+            Geom::Text { angle, .. } | Geom::Symbol { angle, .. } | Geom::Opening { angle, .. } => Some(angle.to_degrees()),
+            Geom::Wall { a, b, .. } => Some((b.y - a.y).atan2(b.x - a.x).to_degrees()),
             _ => None,
         }
     }
@@ -1098,6 +1179,7 @@ impl Doc {
             self.scale = 100.0;
         }
         self.refresh_symbols();
+        self.refresh_arch();
     }
 
     /// 縮尺を変える。文字と寸法の数字は紙の上での大きさを保つ
@@ -1186,7 +1268,8 @@ impl Doc {
                 continue;
             }
             let d = s.dist(p);
-            if d <= tol && best.map_or(true, |(_, bd)| d < bd) {
+            // 同じ近さなら後から描いた（上にある）図形を選ぶ。壁の上のドア・窓など
+            if d <= tol && best.map_or(true, |(_, bd)| d <= bd) {
                 best = Some((i, d));
             }
         }
