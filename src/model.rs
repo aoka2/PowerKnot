@@ -651,6 +651,98 @@ impl Shape {
         }
     }
 
+    /// 形を変えるつまみの位置（選んだ図形1つに出す）
+    pub fn handles(&self) -> Vec<P> {
+        match &self.geom {
+            Geom::Line { a, b } | Geom::Leader { a, b, .. } => vec![*a, *b],
+            Geom::Rect { a, b } => rect_corners(*a, *b).to_vec(),
+            Geom::Poly { pts, .. } => pts.clone(),
+            Geom::Circle { c, r } => vec![*c, polar(*c, *r, 0.0)],
+            Geom::Arc { c, r, start, sweep } => vec![*c, polar(*c, *r, *start), polar(*c, *r, start + sweep)],
+            Geom::Text { p, .. } => vec![*p],
+            Geom::Dim { a, b, p, dir, h } => {
+                let d = dim_parts(*a, *b, *p, *dir, *h);
+                vec![*a, *b, d.d1.mid(d.d2)]
+            }
+        }
+    }
+
+    /// つまみ k を動かすときに、Shift で角度をそろえる基準の点
+    pub fn handle_anchor(&self, k: usize) -> Option<P> {
+        let hs = self.handles();
+        match &self.geom {
+            Geom::Line { .. } | Geom::Leader { .. } => Some(hs[1 - k]),
+            Geom::Rect { .. } => Some(hs[(k + 2) % 4]),
+            Geom::Poly { pts, closed } => {
+                let n = pts.len();
+                if k > 0 {
+                    Some(pts[k - 1])
+                } else if *closed || n > 1 {
+                    Some(if *closed { pts[n - 1] } else { pts[1] })
+                } else {
+                    None
+                }
+            }
+            Geom::Circle { c, .. } | Geom::Arc { c, .. } if k > 0 => Some(*c),
+            Geom::Dim { a, b, .. } if k < 2 => Some(if k == 0 { *b } else { *a }),
+            _ => None,
+        }
+    }
+
+    /// つまみ k を to へ動かして形を変える
+    pub fn move_handle(&mut self, k: usize, to: P) {
+        match &mut self.geom {
+            Geom::Line { a, b } | Geom::Leader { a, b, .. } => {
+                if k == 0 {
+                    *a = to;
+                } else {
+                    *b = to;
+                }
+            }
+            Geom::Rect { a, b } => {
+                // 向かいの角は動かさない
+                let opp = rect_corners(*a, *b)[(k + 2) % 4];
+                *a = opp;
+                *b = to;
+            }
+            Geom::Poly { pts, .. } => {
+                if let Some(p) = pts.get_mut(k) {
+                    *p = to;
+                }
+            }
+            Geom::Circle { c, r } => {
+                if k == 0 {
+                    *c = to;
+                } else {
+                    *r = c.dist(to).max(1e-6);
+                }
+            }
+            Geom::Arc { c, r, start, sweep } => {
+                let ang = (to.y - c.y).atan2(to.x - c.x);
+                match k {
+                    0 => *c = to,
+                    1 => {
+                        // 始まりを動かす（終わりはそのまま）。半径もつまみに合わせる
+                        let end = *start + *sweep;
+                        *start = ang;
+                        *sweep = (end - ang).rem_euclid(std::f64::consts::TAU).max(1e-6);
+                        *r = c.dist(to).max(1e-6);
+                    }
+                    _ => {
+                        *sweep = (ang - *start).rem_euclid(std::f64::consts::TAU).max(1e-6);
+                        *r = c.dist(to).max(1e-6);
+                    }
+                }
+            }
+            Geom::Text { p, .. } => *p = to,
+            Geom::Dim { a, b, p, .. } => match k {
+                0 => *a = to,
+                1 => *b = to,
+                _ => *p = to, // 寸法線はこの点を通る
+            },
+        }
+    }
+
     /// 情報パレットに出す角度（度）。決まった向きがない図形は None
     pub fn angle_deg(&self) -> Option<f64> {
         match &self.geom {
@@ -1208,6 +1300,34 @@ mod tests {
         assert!(r.dist(P::new(5.0, 5.0)) > 4.0);
         r.style.fill = FillKind::Solid;
         assert_eq!(r.dist(P::new(5.0, 5.0)), 0.0);
+    }
+
+    #[test]
+    fn handles_reshape() {
+        let st = Style::default();
+        // 寸法線の位置を動かしても長さは変わらない
+        let mut d = Shape { geom: Geom::Dim { a: P::new(0.0, 0.0), b: P::new(1000.0, 0.0), p: P::new(0.0, 500.0), dir: 0.0, h: 250.0 }, weight: 0.13, layer: 0, class: 0, style: st };
+        d.move_handle(2, P::new(300.0, 900.0));
+        let Geom::Dim { a, b, p, dir, h } = d.geom.clone() else { panic!() };
+        let parts = dim_parts(a, b, p, dir, h);
+        assert!((parts.value - 1000.0).abs() < 1e-9 && (parts.d1.y - 900.0).abs() < 1e-9);
+        // 測る点を動かすと長さが変わる
+        d.move_handle(1, P::new(1500.0, 0.0));
+        let Geom::Dim { a, b, p, dir, h } = d.geom.clone() else { panic!() };
+        assert!((dim_parts(a, b, p, dir, h).value - 1500.0).abs() < 1e-9);
+        // 引出線の矢印の先を伸ばす
+        let mut l = Shape { geom: Geom::Leader { a: P::new(0.0, 0.0), b: P::new(100.0, 100.0), text: "x".into(), h: 10.0 }, weight: 0.13, layer: 0, class: 0, style: st };
+        l.move_handle(0, P::new(-50.0, -50.0));
+        assert_eq!(l.handles()[0], P::new(-50.0, -50.0));
+        // 四角形は向かいの角が残る
+        let mut r = Shape { geom: Geom::Rect { a: P::new(0.0, 0.0), b: P::new(10.0, 10.0) }, weight: 0.25, layer: 0, class: 0, style: st };
+        r.move_handle(2, P::new(20.0, 5.0));
+        let bb = r.bbox();
+        assert_eq!((bb.min, bb.max), (P::new(0.0, 0.0), P::new(20.0, 5.0)));
+        // 円の半径
+        let mut c = Shape { geom: Geom::Circle { c: P::new(0.0, 0.0), r: 10.0 }, weight: 0.25, layer: 0, class: 0, style: st };
+        c.move_handle(1, P::new(0.0, 30.0));
+        assert!((c.bbox().w() - 60.0).abs() < 1e-9);
     }
 
     #[test]

@@ -139,6 +139,8 @@ struct App {
     rotate_by: f64,
     marquee_mods: (bool, bool), // ドラッグ中に見えた Shift, Alt
     moving_from: Option<P>,
+    /// つまみをドラッグ中（図形の番号、つまみの番号）
+    drag_handle: Option<(usize, usize)>,
     // 情報パレット
     ref_point: RefPoint,
     edit_mode: EditMode,
@@ -224,6 +226,7 @@ impl App {
             rotate_by: 90.0,
             marquee_mods: (false, false),
             moving_from: None,
+            drag_handle: None,
             ref_point: RefPoint::default(),
             edit_mode: EditMode::Together,
             new_weight: 0.25,
@@ -593,7 +596,7 @@ impl App {
             }
         };
         for (i, s) in self.doc.shapes.iter().enumerate() {
-            if self.moving_from.is_some() && self.selected.contains(&i) {
+            if (self.moving_from.is_some() && self.selected.contains(&i)) || self.drag_handle.is_some_and(|(j, _)| j == i) {
                 continue; // 動かしている図形自身には吸い付かない
             }
             if self.doc.vis_of(s) == Vis::Hide {
@@ -826,6 +829,7 @@ impl App {
         self.moving_from = None;
         self.in_edit = false;
         self.text_edit = None;
+        self.drag_handle = None;
     }
 
     fn copy(&mut self, ctx: &egui::Context) {
@@ -1584,9 +1588,18 @@ impl App {
             let px = ((s.weight * 4.0) as f32).max(1.0);
             self.paint_shape(&painter, rect, s, Stroke::new(px, color));
             if sel {
-                let bb = s.bbox();
-                for p in [bb.min, bb.max, P::new(bb.min.x, bb.max.y), P::new(bb.max.x, bb.min.y)] {
-                    painter.rect_filled(Rect::from_center_size(self.to_screen(rect, p), Vec2::splat(7.0)), 0.0, color);
+                if self.selected.len() == 1 && self.tool == Tool::Select {
+                    // 1つだけ選んでいるときは形を変えるつまみ（白い四角）
+                    for p in s.handles() {
+                        let r = Rect::from_center_size(self.to_screen(rect, p), Vec2::splat(9.0));
+                        painter.rect_filled(r, 0.0, Color32::WHITE);
+                        painter.rect_stroke(r, 0.0, Stroke::new(1.5, color), egui::StrokeKind::Middle);
+                    }
+                } else {
+                    let bb = s.bbox();
+                    for p in [bb.min, bb.max, P::new(bb.min.x, bb.max.y), P::new(bb.max.x, bb.min.y)] {
+                        painter.rect_filled(Rect::from_center_size(self.to_screen(rect, p), Vec2::splat(7.0)), 0.0, color);
+                    }
                 }
             }
         }
@@ -1602,6 +1615,11 @@ impl App {
                 Tool::Rect => constrain_square(a, sn.p),
                 _ => constrain_angle(a, sn.p, self.angle_step),
             };
+            constrained = true;
+        }
+        let handle_anchor = self.drag_handle.and_then(|(i, k)| self.doc.shapes.get(i).and_then(|s| s.handle_anchor(k)));
+        if let (Some(sn), Some(o), true) = (snap.as_mut(), handle_anchor, shift) {
+            sn.p = constrain_angle(o, sn.p, self.angle_step);
             constrained = true;
         }
         if let (Some(sn), Some(o), true) = (snap.as_mut(), self.move_origin, shift) {
@@ -1676,7 +1694,24 @@ impl App {
                         }
                     }
                     Tool::Select => {
-                        if pressed {
+                        // 1つだけ選んでいる図形のつまみを押したら、その点を動かす
+                        let on_handle = if pressed && self.selected.len() == 1 && !shift {
+                            let i = self.selected[0];
+                            self.doc.shapes.get(i).and_then(|s| {
+                                s.handles()
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(k, &p)| (k, self.to_screen(rect, p).distance(h)))
+                                    .filter(|&(_, d)| d <= 7.0)
+                                    .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
+                                    .map(|(k, _)| (i, k))
+                            })
+                        } else {
+                            None
+                        };
+                        if let Some(hk) = on_handle {
+                            self.drag_handle = Some(hk);
+                        } else if pressed {
                             let raw = self.to_world(rect, h);
                             match self.doc.hit(raw, 6.0 / self.zoom) {
                                 Some(i) => {
@@ -1702,6 +1737,16 @@ impl App {
                                 }
                             }
                         }
+                    }
+                }
+            }
+            // つまみのドラッグ: その点だけ動かして形を変える
+            if let Some((i, k)) = self.drag_handle {
+                if ui.input(|i| i.pointer.primary_down()) && i < self.doc.shapes.len() {
+                    let cur = self.doc.shapes[i].handles().get(k).copied();
+                    if cur.is_some_and(|c| c.dist(sn.p) > 1e-9) {
+                        self.checkpoint();
+                        self.doc.shapes[i].move_handle(k, sn.p);
                     }
                 }
             }
@@ -1798,7 +1843,7 @@ impl App {
                 painter.text(h + Vec2::new(16.0, 34.0), Align2::LEFT_TOP, "Shift 固定", FontId::proportional(12.0), Color32::from_rgb(29, 78, 216));
             }
             // 十字カーソル: 白の縁取りの上に濃い線を重ね、白でも図形の上でも見えるようにする
-            let cp = if self.start.is_some() || self.moving_from.is_some() { self.to_screen(rect, sn.p) } else { h };
+            let cp = if self.start.is_some() || self.moving_from.is_some() || self.drag_handle.is_some() { self.to_screen(rect, sn.p) } else { h };
             let halo = Stroke::new(3.0, Color32::from_rgba_unmultiplied(255, 255, 255, 220));
             let ink = Stroke::new(1.0, Color32::from_rgb(15, 23, 42));
             let arm = 18.0;
@@ -1813,6 +1858,7 @@ impl App {
         if released || !ui.input(|i| i.pointer.primary_down()) {
             self.moving_from = None;
             self.move_origin = None;
+            self.drag_handle = None;
         }
 
         // 範囲選択: 囲んだ図形を選ぶ。Shiftで追加、Altで触れた図形も
@@ -1863,7 +1909,7 @@ impl App {
             (Tool::Dim, true) => "2点目、寸法線を置く所の順にクリック。Escで取り消し",
             (Tool::Leader, false) => "クリックで矢印の先 → 文字を置く所。そのあと文字を打つ",
             (Tool::Leader, true) => "文字を置く所をクリック。Escで取り消し",
-            (Tool::Select, _) => "クリックで選択（Shiftで追加）、文字はダブルクリックで直す。何もない所からドラッグで範囲選択。図形のドラッグで移動。Deleteで削除",
+            (Tool::Select, _) => "クリックで選択（Shiftで追加）。白いつまみのドラッグで点を動かす、文字はダブルクリックで直す。何もない所からドラッグで範囲選択。図形のドラッグで移動。Deleteで削除",
             (_, false) => "クリックで始点。ホイールで拡大縮小、中ボタンかスペース＋ドラッグで移動",
             (_, true) => "クリックで終点。Shiftで垂直・水平・斜め（四角形は正方形）。Escで取り消し",
         };
