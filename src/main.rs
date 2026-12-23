@@ -4,6 +4,8 @@
 mod arch;
 mod arch_ui;
 mod dxf;
+mod edit;
+mod edit_ui;
 mod model;
 mod nav;
 mod pdf;
@@ -93,6 +95,13 @@ enum Tool {
     Wall,
     /// ドア・窓（App::open_kind）
     Opening,
+    /// 多角形（閉じた形）と折れ線
+    Polygon,
+    Polyline,
+    /// オフセット・トリム・結合（2本の線を角でつなぐ）
+    Offset,
+    Trim,
+    Join,
 }
 
 /// 寸法ツールの種類
@@ -221,6 +230,10 @@ struct App {
     open_kind: arch::OpeningKind,
     open_w: f64,
     open_hinge: bool,
+    // 多角形・折れ線で置いた点、オフセットの距離、結合の1本目
+    poly_pts: Vec<P>,
+    offset_d: f64,
+    join_first: Option<(usize, P)>,
 }
 
 struct PdfDialog {
@@ -316,6 +329,9 @@ impl App {
             open_kind: arch::OpeningKind::Door,
             open_w: 800.0,
             open_hinge: false,
+            poly_pts: vec![],
+            offset_d: 100.0,
+            join_first: None,
             nav_tab: NavTab::default(),
             name_dialog: None,
             delete_layer: None,
@@ -737,7 +753,7 @@ impl App {
             }
             Tool::Leader => Some(Geom::Leader { a, b, text: String::new(), h: self.text_h() }),
             Tool::Wall => Some(Geom::Wall { a, b, t: self.wall_t, cache: Default::default() }),
-            Tool::Select | Tool::Rotate | Tool::Text | Tool::Symbol | Tool::Opening => None,
+            _ => None,
         }
     }
 
@@ -1019,8 +1035,14 @@ impl App {
                     match key {
                         egui::Key::D => pick_opening = Some(false),
                         egui::Key::W => pick_opening = Some(true),
+                        egui::Key::L => self.tool = Tool::Trim,
                         _ => {}
                     }
+                    continue;
+                }
+                // Shift+-（日本語キーボードでは = になることもある）でオフセット
+                if modifiers.shift && !modifiers.alt && matches!(key, egui::Key::Minus | egui::Key::Equals) {
+                    self.tool = Tool::Offset;
                     continue;
                 }
                 let t = match (key, modifiers.alt) {
@@ -1038,6 +1060,9 @@ impl App {
                     (egui::Key::Num6, _) => Tool::Circle,
                     (egui::Key::Num3, _) => Tool::Arc,
                     (egui::Key::Num9, _) => Tool::Wall,
+                    (egui::Key::Num8, _) => Tool::Polygon,
+                    (egui::Key::Num5, _) => Tool::Polyline,
+                    (egui::Key::Semicolon, _) => Tool::Join,
                     _ => continue,
                 };
                 self.tool = t;
@@ -1156,8 +1181,15 @@ impl App {
         if dup {
             self.duplicate();
         }
+        let enter = ctx.input(|i| i.key_pressed(egui::Key::Enter));
+        if enter && matches!(self.tool, Tool::Polygon | Tool::Polyline) {
+            self.finish_poly(self.tool == Tool::Polygon);
+        }
         if esc {
-            if self.start.is_some() {
+            if !self.poly_pts.is_empty() || self.join_first.is_some() {
+                self.poly_pts.clear();
+                self.join_first = None;
+            } else if self.start.is_some() {
                 self.start = None;
                 self.second = None;
             } else if self.tool == Tool::Symbol {
@@ -1333,10 +1365,22 @@ impl App {
         ui.selectable_value(&mut self.tool, Tool::Rect, "四角形        4");
         ui.selectable_value(&mut self.tool, Tool::Circle, "円            6");
         ui.selectable_value(&mut self.tool, Tool::Arc, "円弧          3");
+        ui.selectable_value(&mut self.tool, Tool::Polygon, "多角形        8");
+        ui.selectable_value(&mut self.tool, Tool::Polyline, "折れ線        5");
         ui.add_space(8.0);
         ui.strong("加工");
         ui.add_space(4.0);
         ui.selectable_value(&mut self.tool, Tool::Rotate, "回転");
+        ui.selectable_value(&mut self.tool, Tool::Offset, "オフセット Shift+-");
+        if self.tool == Tool::Offset {
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                ui.label("距離");
+                ui.add(egui::DragValue::new(&mut self.offset_d).speed(5.0).range(0.1..=1e6).suffix(" mm"));
+            });
+        }
+        ui.selectable_value(&mut self.tool, Tool::Trim, "トリム Alt+Shift+L");
+        ui.selectable_value(&mut self.tool, Tool::Join, "結合          ;");
         ui.add_space(8.0);
         ui.strong("注釈");
         ui.add_space(4.0);
@@ -1813,6 +1857,13 @@ impl App {
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, Color32::WHITE);
         self.paint_k = self.doc.scale;
+        // 道具を替えたら、途中の点や1本目の線は捨てる
+        if !matches!(self.tool, Tool::Polygon | Tool::Polyline) {
+            self.poly_pts.clear();
+        }
+        if self.tool != Tool::Join {
+            self.join_first = None;
+        }
 
         if self.fit_all {
             self.fit_all = false;
@@ -1884,7 +1935,7 @@ impl App {
         let mut snap = hover.map(|h| self.snap(rect, h));
         // Shift: 線は垂直・水平・斜め（角度の刻み）、四角形は正方形
         let mut constrained = false;
-        if let (Some(sn), Some(a), true) = (snap.as_mut(), self.start, shift) {
+        if let (Some(sn), Some(a), true) = (snap.as_mut(), self.start.or(self.poly_pts.last().copied()), shift) {
             sn.p = match self.tool {
                 Tool::Rect => constrain_square(a, sn.p),
                 _ => constrain_angle(a, sn.p, self.angle_step),
@@ -1933,6 +1984,25 @@ impl App {
                     Tool::Text => {
                         if pressed {
                             self.text_edit = Some(TextEditor { at: sn.p, leader: None, target: None, buf: String::new(), focus: true });
+                        }
+                    }
+                    Tool::Polygon | Tool::Polyline => {
+                        if pressed {
+                            let close_tol = self.snap_px as f64 / self.zoom;
+                            let closing = self.tool == Tool::Polygon && self.poly_pts.len() >= 3 && self.poly_pts[0].dist(sn.p) <= close_tol;
+                            let repeat = self.poly_pts.last().is_some_and(|q| q.dist(sn.p) < 1e-6);
+                            if closing || repeat {
+                                // 始点をクリックで閉じる、同じ点をもう一度（ダブルクリック）で終わり
+                                self.finish_poly(self.tool == Tool::Polygon);
+                            } else {
+                                self.poly_pts.push(sn.p);
+                            }
+                        }
+                    }
+                    Tool::Offset | Tool::Trim | Tool::Join => {
+                        if pressed {
+                            let raw = self.to_world(rect, h);
+                            self.edit_click(raw);
                         }
                     }
                     Tool::Opening => {
@@ -2124,6 +2194,7 @@ impl App {
                 painter.text(h + Vec2::new(16.0, 16.0), Align2::LEFT_TOP, txt, FontId::proportional(13.0), Color32::from_rgb(194, 65, 12));
             }
 
+            self.edit_preview(&painter, rect, h, sn.p);
             // 置く前のドア・窓
             if self.tool == Tool::Opening {
                 let g = self.opening_at(sn.p);
@@ -2212,6 +2283,11 @@ impl App {
             (Tool::Dim, true) => "2点目、寸法線を置く所の順にクリック。Escで取り消し",
             (Tool::Leader, false) => "クリックで矢印の先 → 文字を置く所。そのあと文字を打つ",
             (Tool::Leader, true) => "文字を置く所をクリック。Escで取り消し",
+            (Tool::Polygon, _) => "クリックで点を置いていく。始点をクリックかダブルクリック・Enterで閉じる。Shiftで角度を固定。Escで取り消し",
+            (Tool::Polyline, _) => "クリックで点を置いていく。ダブルクリックかEnterで終わり。Shiftで角度を固定。Escで取り消し",
+            (Tool::Offset, _) => "図形の、ずらしたい側をクリックすると、距離（左の欄）だけ離れた写しを作る",
+            (Tool::Trim, _) => "消したい部分をクリック。ほかの線と交わる所で区切って、その部分だけ消す",
+            (Tool::Join, _) => "1本目の線、2本目の線の順にクリック。延ばすか切って角でつなぐ（クリックした側を残す）",
             (Tool::Wall, false) => "クリックで壁の始点。続けてクリックすると壁がつながる。ダブルクリックかEscで終わり",
             (Tool::Wall, true) => "クリックで次の点（続けて描ける）。Shiftで角度を固定。ダブルクリックかEscで終わり",
             (Tool::Opening, _) => "壁の上をクリックすると、壁を切り欠いて置く。カーソルのある側に開く。種類と幅は左の欄で",
