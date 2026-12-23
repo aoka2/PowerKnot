@@ -71,6 +71,12 @@ pub enum Geom {
         hinge: bool,
         #[serde(default)]
         swing: bool,
+        /// 高さ（mm、建具表に出す）
+        #[serde(default = "crate::arch::default_open_h")]
+        h: f64,
+        /// 建具記号（空なら建具表で D1, W1… と自動で付ける）
+        #[serde(default)]
+        mark: String,
     },
 }
 

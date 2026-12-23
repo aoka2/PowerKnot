@@ -358,7 +358,7 @@ mod tests {
         let mut st = Style::default();
         st.fill = FillKind::Solid;
         let wall = |ax: f64, ay: f64, bx: f64, by: f64| Shape { geom: Geom::Wall { a: P::new(ax, ay), b: P::new(bx, by), t: 100.0, cache: WallCache::default() }, weight: 0.35, layer: 0, class: 0, style: st };
-        let door = Shape { geom: Geom::Opening { p: P::new(500.0, 0.0), angle: 0.0, w: 400.0, t: 0.0, kind: OpeningKind::Door, hinge: false, swing: false }, weight: 0.13, layer: 0, class: 0, style: Style::default() };
+        let door = Shape { geom: Geom::Opening { p: P::new(500.0, 0.0), angle: 0.0, w: 400.0, t: 0.0, kind: OpeningKind::Door, hinge: false, swing: false, h: 2000.0, mark: String::new() }, weight: 0.13, layer: 0, class: 0, style: Style::default() };
         let mut d = Doc { shapes: vec![wall(0.0, 0.0, 1000.0, 0.0), wall(1000.0, 0.0, 1000.0, 1000.0), door], ..Default::default() };
         d.refresh_arch();
         let before: Vec<Shape> = flatten(&d.shapes);

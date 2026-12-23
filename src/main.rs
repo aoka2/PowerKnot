@@ -9,6 +9,8 @@ mod edit_ui;
 mod model;
 mod nav;
 mod pdf;
+mod schedule;
+mod schedule_ui;
 mod sheet;
 mod sheet_ui;
 mod symbol;
@@ -102,6 +104,9 @@ enum Tool {
     Offset,
     Trim,
     Join,
+    /// 隅の丸めと面取り（2本の線の角）
+    Fillet,
+    Chamfer,
 }
 
 /// 寸法ツールの種類
@@ -234,6 +239,11 @@ struct App {
     poly_pts: Vec<P>,
     offset_d: f64,
     join_first: Option<(usize, P)>,
+    fillet_r: f64,
+    chamfer_d: f64,
+    // 建具表・面積表
+    schedule: Option<schedule::Kind>,
+    area_class: Option<u32>,
 }
 
 struct PdfDialog {
@@ -332,6 +342,10 @@ impl App {
             poly_pts: vec![],
             offset_d: 100.0,
             join_first: None,
+            fillet_r: 300.0,
+            chamfer_d: 300.0,
+            schedule: None,
+            area_class: None,
             nav_tab: NavTab::default(),
             name_dialog: None,
             delete_layer: None,
@@ -1047,6 +1061,7 @@ impl App {
                 }
                 let t = match (key, modifiers.alt) {
                     (egui::Key::Num1, true) => Tool::Leader,
+                    (egui::Key::Num7, true) => Tool::Chamfer,
                     (egui::Key::Num0, true) => {
                         sym_key = true;
                         continue;
@@ -1062,6 +1077,7 @@ impl App {
                     (egui::Key::Num9, _) => Tool::Wall,
                     (egui::Key::Num8, _) => Tool::Polygon,
                     (egui::Key::Num5, _) => Tool::Polyline,
+                    (egui::Key::Num7, _) => Tool::Fillet,
                     (egui::Key::Semicolon, _) => Tool::Join,
                     _ => continue,
                 };
@@ -1319,7 +1335,17 @@ impl App {
                     self.pick_opening_tool(true);
                 }
             });
-            for name in ["文字", "ツール", "ウインドウ", "ヘルプ"] {
+            ui.menu_button("ツール", |ui| {
+                if ui.button("建具表…").clicked() {
+                    self.finish_symbol_edit();
+                    self.schedule = Some(schedule::Kind::Openings);
+                }
+                if ui.button("面積表…").clicked() {
+                    self.finish_symbol_edit();
+                    self.schedule = Some(schedule::Kind::Areas);
+                }
+            });
+            for name in ["文字", "ウインドウ", "ヘルプ"] {
                 ui.add_enabled(false, egui::Button::new(name));
             }
         });
@@ -1381,6 +1407,22 @@ impl App {
         }
         ui.selectable_value(&mut self.tool, Tool::Trim, "トリム Alt+Shift+L");
         ui.selectable_value(&mut self.tool, Tool::Join, "結合          ;");
+        ui.selectable_value(&mut self.tool, Tool::Fillet, "隅の丸め      7");
+        if self.tool == Tool::Fillet {
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                ui.label("半径");
+                ui.add(egui::DragValue::new(&mut self.fillet_r).speed(5.0).range(0.1..=1e6).suffix(" mm"));
+            });
+        }
+        ui.selectable_value(&mut self.tool, Tool::Chamfer, "面取り   Alt+7");
+        if self.tool == Tool::Chamfer {
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                ui.label("距離");
+                ui.add(egui::DragValue::new(&mut self.chamfer_d).speed(5.0).range(0.1..=1e6).suffix(" mm"));
+            });
+        }
         ui.add_space(8.0);
         ui.strong("注釈");
         ui.add_space(4.0);
@@ -1861,7 +1903,7 @@ impl App {
         if !matches!(self.tool, Tool::Polygon | Tool::Polyline) {
             self.poly_pts.clear();
         }
-        if self.tool != Tool::Join {
+        if !matches!(self.tool, Tool::Join | Tool::Fillet | Tool::Chamfer) {
             self.join_first = None;
         }
 
@@ -1999,7 +2041,7 @@ impl App {
                             }
                         }
                     }
-                    Tool::Offset | Tool::Trim | Tool::Join => {
+                    Tool::Offset | Tool::Trim | Tool::Join | Tool::Fillet | Tool::Chamfer => {
                         if pressed {
                             let raw = self.to_world(rect, h);
                             self.edit_click(raw);
@@ -2287,6 +2329,8 @@ impl App {
             (Tool::Polyline, _) => "クリックで点を置いていく。ダブルクリックかEnterで終わり。Shiftで角度を固定。Escで取り消し",
             (Tool::Offset, _) => "図形の、ずらしたい側をクリックすると、距離（左の欄）だけ離れた写しを作る",
             (Tool::Trim, _) => "消したい部分をクリック。ほかの線と交わる所で区切って、その部分だけ消す",
+            (Tool::Fillet, _) => "1本目、2本目の線の順にクリック。角を半径（左の欄）の円弧で丸める（クリックした側を残す）",
+            (Tool::Chamfer, _) => "1本目、2本目の線の順にクリック。角から距離（左の欄）の所で斜めに切る（クリックした側を残す）",
             (Tool::Join, _) => "1本目の線、2本目の線の順にクリック。延ばすか切って角でつなぐ（クリックした側を残す）",
             (Tool::Wall, false) => "クリックで壁の始点。続けてクリックすると壁がつながる。ダブルクリックかEscで終わり",
             (Tool::Wall, true) => "クリックで次の点（続けて描ける）。Shiftで角度を固定。ダブルクリックかEscで終わり",
@@ -2830,5 +2874,8 @@ impl eframe::App for App {
         self.pdf_dialog_ui(&ctx);
         self.sheet_dialogs(&ctx);
         self.symbol_dialogs(&ctx);
+        if self.in_sheet().is_none() {
+            self.schedule_window(&ctx);
+        }
     }
 }

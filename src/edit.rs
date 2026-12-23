@@ -410,6 +410,71 @@ pub fn join_lines(a1: P, b1: P, ck1: P, a2: P, b2: P, ck2: P) -> Option<((P, P),
     Some((fix(a1, b1, ck1), fix(a2, b2, ck2)))
 }
 
+/// 角の仕上げ方
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Corner {
+    /// 半径 r の円弧で丸める
+    Round(f64),
+    /// 角から d の所で斜めに切る
+    Cut(f64),
+}
+
+/// 2本の線を角でつないでから、その角を丸める・面取りする。
+/// 返すのは 線1、線2、角に足す図形（円弧か直線）
+pub fn corner_lines(a1: P, b1: P, ck1: P, a2: P, b2: P, ck2: P, how: Corner) -> Result<((P, P), (P, P), Geom), &'static str> {
+    let ((p1, q1), (p2, q2)) = join_lines(a1, b1, ck1, a2, b2, ck2).ok_or("平行な線には使えません")?;
+    // join_lines は角の側の端を交点にしている。交点 x と、残る遠い端
+    let (x, far1, x_first1) = if p1 == q1 { return Err("線が短すぎます") } else if is_corner(p1, p2, q2) { (p1, q1, true) } else { (q1, p1, false) };
+    let (far2, x_first2) = if p2.dist(x) < 1e-9 { (q2, true) } else { (p2, false) };
+    let unit = |v: P| {
+        let l = (v.x * v.x + v.y * v.y).sqrt();
+        P::new(v.x / l, v.y / l)
+    };
+    let (l1, l2) = (x.dist(far1), x.dist(far2));
+    if l1 < 1e-9 || l2 < 1e-9 {
+        return Err("線が短すぎます");
+    }
+    let u1 = unit(P::new(far1.x - x.x, far1.y - x.y));
+    let u2 = unit(P::new(far2.x - x.x, far2.y - x.y));
+    let cos = (u1.x * u2.x + u1.y * u2.y).clamp(-1.0, 1.0);
+    let theta = cos.acos(); // 2本の線の間の角
+    if theta < 1e-6 || theta > std::f64::consts::PI - 1e-6 {
+        return Err("まっすぐ続く線には使えません");
+    }
+    let (d, extra) = match how {
+        Corner::Round(r) => {
+            let d = r / (theta / 2.0).tan();
+            let t1 = P::new(x.x + u1.x * d, x.y + u1.y * d);
+            let t2 = P::new(x.x + u2.x * d, x.y + u2.y * d);
+            let bis = unit(P::new(u1.x + u2.x, u1.y + u2.y));
+            let k = r / (theta / 2.0).sin();
+            let c = P::new(x.x + bis.x * k, x.y + bis.y * k);
+            let (s1, s2) = ((t1.y - c.y).atan2(t1.x - c.x), (t2.y - c.y).atan2(t2.x - c.x));
+            let mut start = s1;
+            let mut sweep = (s2 - s1).rem_euclid(TAU);
+            if sweep > std::f64::consts::PI {
+                start = s2;
+                sweep = TAU - sweep;
+            }
+            (d, Geom::Arc { c, r, start, sweep })
+        }
+        Corner::Cut(d) => (d, Geom::Line { a: P::new(x.x + u1.x * d, x.y + u1.y * d), b: P::new(x.x + u2.x * d, x.y + u2.y * d) }),
+    };
+    if d > l1 + 1e-9 || d > l2 + 1e-9 {
+        return Err("半径（距離）が大きすぎて線に収まりません");
+    }
+    let t1 = P::new(x.x + u1.x * d, x.y + u1.y * d);
+    let t2 = P::new(x.x + u2.x * d, x.y + u2.y * d);
+    let line1 = if x_first1 { (t1, far1) } else { (far1, t1) };
+    let line2 = if x_first2 { (t2, far2) } else { (far2, t2) };
+    Ok((line1, line2, extra))
+}
+
+/// p が、もう1本の線（p2-q2）の端と同じ点か（= 交点の側の端か）
+fn is_corner(p: P, p2: P, q2: P) -> bool {
+    p.dist(p2) < 1e-9 || p.dist(q2) < 1e-9
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -487,5 +552,18 @@ mod tests {
         assert_eq!(pts.len(), 2);
         let pts = intersect(Prim::Arc { c: P::new(0.0, 0.0), r: 50.0, start: 0.0, sweep: TAU }, Prim::Arc { c: P::new(60.0, 0.0), r: 50.0, start: 0.0, sweep: TAU });
         assert_eq!(pts.len(), 2);
+    }
+
+    #[test]
+    fn fillet_and_chamfer() {
+        let (l1, l2, arc) = corner_lines(P::new(0.0, 0.0), P::new(100.0, 0.0), P::new(10.0, 0.0), P::new(100.0, 0.0), P::new(100.0, 100.0), P::new(100.0, 90.0), Corner::Round(20.0)).unwrap();
+        assert!(l1.0.dist(P::new(0.0, 0.0)) < 1e-9 && l1.1.dist(P::new(80.0, 0.0)) < 1e-9, "{l1:?}");
+        assert!(l2.0.dist(P::new(100.0, 20.0)) < 1e-9, "{l2:?}");
+        let Geom::Arc { c, r, sweep, .. } = arc else { panic!() };
+        assert!(c.dist(P::new(80.0, 20.0)) < 1e-9 && (r - 20.0).abs() < 1e-9 && (sweep - std::f64::consts::FRAC_PI_2).abs() < 1e-9);
+        let (_, _, cut) = corner_lines(P::new(0.0, 0.0), P::new(90.0, 0.0), P::new(10.0, 0.0), P::new(100.0, 10.0), P::new(100.0, 100.0), P::new(100.0, 90.0), Corner::Cut(10.0)).unwrap();
+        let Geom::Line { a, b } = cut else { panic!() };
+        assert!(a.dist(P::new(90.0, 0.0)) < 1e-9 && b.dist(P::new(100.0, 10.0)) < 1e-9);
+        assert!(corner_lines(P::new(0.0, 0.0), P::new(100.0, 0.0), P::new(10.0, 0.0), P::new(100.0, 0.0), P::new(100.0, 100.0), P::new(100.0, 90.0), Corner::Round(500.0)).is_err());
     }
 }

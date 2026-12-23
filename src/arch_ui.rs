@@ -34,7 +34,7 @@ impl App {
         };
         let style = Style { fill: FillKind::None, ..self.new_style };
         Shape {
-            geom: Geom::Opening { p, angle, w: self.open_w, t, kind: self.open_kind, hinge: self.open_hinge && !self.open_kind.is_window(), swing },
+            geom: Geom::Opening { p, angle, w: self.open_w, t, kind: self.open_kind, hinge: self.open_hinge && !self.open_kind.is_window(), swing, h: self.open_kind.default_height(), mark: String::new() },
             weight: self.new_weight.min(0.18),
             layer: self.doc.active_layer,
             class: self.doc.active_class,
@@ -93,9 +93,9 @@ impl App {
                 }
                 ui.weak("端どうしをつなげると角がそろいます。白いつまみで端を動かせます");
             }
-            Geom::Opening { w, kind, .. } => {
+            Geom::Opening { w, kind, h, mark, .. } => {
                 ui.strong(if kind.is_window() { "窓" } else { "ドア" });
-                let (mut ww, mut kk) = (w, kind);
+                let (mut ww, mut kk, mut hh, mut mm) = (w, kind, h, mark.clone());
                 let mut changed = false;
                 let mut flip: (bool, bool) = (false, false);
                 egui::Grid::new("opening").num_columns(2).show(ui, |ui| {
@@ -109,6 +109,12 @@ impl App {
                     ui.label("幅");
                     changed |= ui.add(egui::DragValue::new(&mut ww).speed(10.0).range(100.0..=10000.0).suffix(" mm")).changed();
                     ui.end_row();
+                    ui.label("高さ");
+                    changed |= ui.add(egui::DragValue::new(&mut hh).speed(10.0).range(100.0..=10000.0).suffix(" mm")).changed();
+                    ui.end_row();
+                    ui.label("記号");
+                    changed |= ui.add(egui::TextEdit::singleline(&mut mm).desired_width(80.0).hint_text("自動")).on_hover_text("空のままなら建具表で D1、W1… と自動で付きます").changed();
+                    ui.end_row();
                 });
                 ui.horizontal(|ui| {
                     if !kk.is_window() && ui.button("吊元を反転").clicked() {
@@ -120,9 +126,14 @@ impl App {
                 });
                 if changed || flip.0 || flip.1 {
                     self.checkpoint();
-                    if let Geom::Opening { w, kind, hinge, swing, .. } = &mut self.doc.shapes[i].geom {
+                    if let Geom::Opening { w, kind, hinge, swing, h, mark, .. } = &mut self.doc.shapes[i].geom {
                         *w = ww;
+                        if *kind != kk && hh == kind.default_height() {
+                            hh = kk.default_height(); // ドアと窓を替えたら高さもそれらしく
+                        }
                         *kind = kk;
+                        *h = hh;
+                        *mark = mm.trim().to_owned();
                         *hinge ^= flip.0;
                         *swing ^= flip.1;
                     }

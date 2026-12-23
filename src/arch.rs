@@ -5,6 +5,11 @@
 use crate::model::*;
 use serde::{Deserialize, Serialize};
 
+/// 古いファイルのドア・窓の高さ
+pub fn default_open_h() -> f64 {
+    2000.0
+}
+
 /// 建具の種類
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum OpeningKind {
@@ -34,6 +39,10 @@ impl OpeningKind {
     }
     pub fn is_window(self) -> bool {
         matches!(self, OpeningKind::Window | OpeningKind::Fix)
+    }
+    /// 新しく置くときの高さ（mm）
+    pub fn default_height(self) -> f64 {
+        if self.is_window() { 1100.0 } else { 2000.0 }
     }
     /// 新しく置くときの幅（mm）
     pub fn default_width(self) -> f64 {
@@ -201,7 +210,7 @@ pub fn wall_parts(s: &Shape) -> Vec<Shape> {
 
 /// ドア・窓の形
 pub fn opening_parts(s: &Shape) -> Vec<Shape> {
-    let Geom::Opening { p, angle, w, t, kind, hinge, swing } = &s.geom else { return vec![] };
+    let Geom::Opening { p, angle, w, t, kind, hinge, swing, .. } = &s.geom else { return vec![] };
     let (w, t) = (*w, *t);
     let h = w / 2.0;
     let thin = s.weight.min(0.13);
@@ -443,7 +452,7 @@ mod tests {
 
     #[test]
     fn door_cuts_wall() {
-        let door = Shape { geom: Geom::Opening { p: P::new(500.0, 0.0), angle: 0.0, w: 800.0, t: 0.0, kind: OpeningKind::Door, hinge: false, swing: false }, weight: 0.13, layer: 0, class: 0, style: Style::default() };
+        let door = Shape { geom: Geom::Opening { p: P::new(500.0, 0.0), angle: 0.0, w: 800.0, t: 0.0, kind: OpeningKind::Door, hinge: false, swing: false, h: 2000.0, mark: String::new() }, weight: 0.13, layer: 0, class: 0, style: Style::default() };
         let mut d = Doc { shapes: vec![wall(0.0, 0.0, 2000.0, 0.0), door], ..Default::default() };
         d.refresh_arch();
         let Geom::Opening { t, .. } = d.shapes[1].geom else { panic!() };

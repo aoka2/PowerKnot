@@ -68,9 +68,9 @@ impl App {
                     }
                 }
             }
-            Tool::Join => {
+            Tool::Join | Tool::Fillet | Tool::Chamfer => {
                 let Geom::Line { a, b } = self.doc.shapes[i].geom else {
-                    self.message = Some("結合は直線どうしに使えます".into());
+                    self.message = Some("結合・隅の丸め・面取りは直線どうしに使えます".into());
                     return;
                 };
                 match self.join_first {
@@ -79,6 +79,23 @@ impl App {
                     Some((j, ck)) => {
                         self.join_first = None;
                         let Some(Geom::Line { a: a1, b: b1 }) = self.doc.shapes.get(j).map(|s| s.geom.clone()) else { return };
+                        if self.tool != Tool::Join {
+                            let how = if self.tool == Tool::Fillet { Corner::Round(self.fillet_r) } else { Corner::Cut(self.chamfer_d) };
+                            match corner_lines(a1, b1, ck, a, b, raw, how) {
+                                Ok(((p1, q1), (p2, q2), extra)) => {
+                                    self.checkpoint();
+                                    self.doc.shapes[j].geom = Geom::Line { a: p1, b: q1 };
+                                    self.doc.shapes[i].geom = Geom::Line { a: p2, b: q2 };
+                                    // 角の円弧・斜めの線は1本目の線と同じ線の設定で
+                                    let mut s = self.doc.shapes[j].clone();
+                                    s.geom = extra;
+                                    self.doc.shapes.push(s);
+                                    self.selected = vec![j, i, self.doc.shapes.len() - 1];
+                                }
+                                Err(e) => self.message = Some(e.into()),
+                            }
+                            return;
+                        }
                         match join_lines(a1, b1, ck, a, b, raw) {
                             Some(((p1, q1), (p2, q2))) => {
                                 self.checkpoint();
@@ -116,7 +133,7 @@ impl App {
                 let last = *self.poly_pts.last().unwrap();
                 label(format!("長さ {:.0}  角度 {:.1}°  点 {}", last.dist(cur), (cur.y - last.y).atan2(cur.x - last.x).to_degrees(), self.poly_pts.len()));
             }
-            Tool::Offset | Tool::Trim | Tool::Join => {
+            Tool::Offset | Tool::Trim | Tool::Join | Tool::Fillet | Tool::Chamfer => {
                 let raw = self.to_world(rect, h);
                 if let Some((j, _)) = self.join_first {
                     if let Some(s) = self.doc.shapes.get(j) {
@@ -146,6 +163,19 @@ impl App {
                         }
                     }
                     _ => {
+                        // 隅の丸め・面取りは、できあがりを薄く見せる
+                        if let (Some((j, ck)), Geom::Line { a, b }, true) = (self.join_first, &s.geom, self.tool != Tool::Join) {
+                            if let Some(Geom::Line { a: a1, b: b1 }) = self.doc.shapes.get(j).map(|s| s.geom.clone()) {
+                                let how = if self.tool == Tool::Fillet { Corner::Round(self.fillet_r) } else { Corner::Cut(self.chamfer_d) };
+                                if j != i {
+                                    if let Ok(((p1, q1), (p2, q2), extra)) = corner_lines(a1, b1, ck, *a, *b, raw, how) {
+                                        for g in [Geom::Line { a: p1, b: q1 }, Geom::Line { a: p2, b: q2 }, extra] {
+                                            self.paint_shape(painter, rect, &Shape { geom: g, ..s.clone() }, Stroke::new(2.0, Color32::from_rgb(22, 163, 74)));
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         self.paint_shape(painter, rect, s, Stroke::new(2.0, blue));
                         label(if self.join_first.is_some() { "2本目の線をクリック".into() } else { "1本目の線をクリック（残す側）".into() });
                     }
