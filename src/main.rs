@@ -140,6 +140,29 @@ enum EditMode {
     Each,
 }
 
+/// 複数選んだときの外枠のつまみをドラッグ中
+struct GroupDrag {
+    k: usize,                // つまみの番号（group_handles の順）
+    anchor: P,               // 反対側の固定する点
+    from: P,                 // 押したときのつまみの位置
+    orig: Vec<(usize, Shape)>, // 押したときの図形（毎回ここから拡大縮小して誤差をためない）
+}
+
+/// 外枠の8つのつまみ。左下から反時計回りに角・辺の中点が交互に並ぶ。反対側は (k + 4) % 8
+fn group_handles(bb: BBox) -> [P; 8] {
+    let c = bb.min.mid(bb.max);
+    [
+        P::new(bb.min.x, bb.min.y),
+        P::new(c.x, bb.min.y),
+        P::new(bb.max.x, bb.min.y),
+        P::new(bb.max.x, c.y),
+        P::new(bb.max.x, bb.max.y),
+        P::new(c.x, bb.max.y),
+        P::new(bb.min.x, bb.max.y),
+        P::new(bb.min.x, c.y),
+    ]
+}
+
 struct Snap {
     p: P,
     kind: Option<SnapKind>,
@@ -172,6 +195,7 @@ struct App {
     moving_from: Option<P>,
     /// つまみをドラッグ中（図形の番号、つまみの番号）
     drag_handle: Option<(usize, usize)>,
+    group_drag: Option<GroupDrag>,
     // 情報パレット
     ref_point: RefPoint,
     edit_mode: EditMode,
@@ -291,6 +315,7 @@ impl App {
             marquee_mods: (false, false),
             moving_from: None,
             drag_handle: None,
+            group_drag: None,
             ref_point: RefPoint::default(),
             edit_mode: EditMode::Together,
             new_weight: 0.25,
@@ -695,7 +720,7 @@ impl App {
             }
         };
         for (i, s) in self.doc.shapes.iter().enumerate() {
-            if (self.moving_from.is_some() && self.selected.contains(&i)) || self.drag_handle.is_some_and(|(j, _)| j == i) {
+            if ((self.moving_from.is_some() || self.group_drag.is_some()) && self.selected.contains(&i)) || self.drag_handle.is_some_and(|(j, _)| j == i) {
                 continue; // 動かしている図形自身には吸い付かない
             }
             if self.doc.vis_of(s) == Vis::Hide {
@@ -967,6 +992,7 @@ impl App {
         self.in_edit = false;
         self.text_edit = None;
         self.drag_handle = None;
+        self.group_drag = None;
     }
 
     fn copy(&mut self, ctx: &egui::Context) {
@@ -1958,11 +1984,25 @@ impl App {
                         painter.rect_filled(r, 0.0, Color32::WHITE);
                         painter.rect_stroke(r, 0.0, Stroke::new(1.5, color), egui::StrokeKind::Middle);
                     }
-                } else {
+                } else if self.tool != Tool::Select || self.selected.len() == 1 {
                     let bb = s.bbox();
                     for p in [bb.min, bb.max, P::new(bb.min.x, bb.max.y), P::new(bb.max.x, bb.min.y)] {
                         painter.rect_filled(Rect::from_center_size(self.to_screen(rect, p), Vec2::splat(7.0)), 0.0, color);
                     }
+                }
+            }
+        }
+
+        // 複数選んでいるときは、全体の外枠に8つのつまみ。ドラッグで全体を拡大縮小する
+        if self.selected.len() > 1 && self.tool == Tool::Select {
+            if let Some(bb) = self.selection_bbox() {
+                let blue = Color32::from_rgb(29, 78, 216);
+                let r = Rect::from_two_pos(self.to_screen(rect, bb.min), self.to_screen(rect, bb.max));
+                painter.rect_stroke(r, 0.0, Stroke::new(1.0, blue.gamma_multiply(0.6)), egui::StrokeKind::Middle);
+                for p in group_handles(bb) {
+                    let r = Rect::from_center_size(self.to_screen(rect, p), Vec2::splat(9.0));
+                    painter.rect_filled(r, 0.0, Color32::WHITE);
+                    painter.rect_stroke(r, 0.0, Stroke::new(1.5, blue), egui::StrokeKind::Middle);
                 }
             }
         }
@@ -2108,8 +2148,25 @@ impl App {
                         } else {
                             None
                         };
+                        // 複数選んでいるときの外枠のつまみ
+                        let on_group = if pressed && on_handle.is_none() && self.selected.len() > 1 && !shift {
+                            self.selection_bbox().and_then(|bb| {
+                                let hs = group_handles(bb);
+                                hs.iter()
+                                    .enumerate()
+                                    .map(|(k, &p)| (k, self.to_screen(rect, p).distance(h)))
+                                    .filter(|&(_, d)| d <= 7.0)
+                                    .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
+                                    .map(|(k, _)| (k, hs[k], hs[(k + 4) % 8]))
+                            })
+                        } else {
+                            None
+                        };
                         if let Some(hk) = on_handle {
                             self.drag_handle = Some(hk);
+                        } else if let Some((k, from, anchor)) = on_group {
+                            let orig = self.selected.iter().map(|&i| (i, self.doc.shapes[i].clone())).collect();
+                            self.group_drag = Some(GroupDrag { k, anchor, from, orig });
                         } else if pressed {
                             let raw = self.to_world(rect, h);
                             match self.doc.hit(raw, 6.0 / self.zoom) {
@@ -2147,6 +2204,32 @@ impl App {
                         self.checkpoint();
                         self.doc.shapes[i].move_handle(k, sn.p);
                         self.settle_openings(&[i]);
+                    }
+                }
+            }
+            // 外枠のつまみのドラッグ: 反対側を止めて全体を拡大縮小。Shift で縦横の比を保つ
+            if let Some(g) = &self.group_drag {
+                if ui.input(|i| i.pointer.primary_down()) && (self.in_edit || sn.p.dist(g.from) > 1e-9) {
+                    let keep = ui.input(|i| i.modifiers.shift);
+                    let ratio = |cur: f64, from: f64, a: f64| if (from - a).abs() > 1e-9 { (cur - a) / (from - a) } else { 1.0 };
+                    let corner = g.k % 2 == 0;
+                    let mut sx = if corner || g.k == 3 || g.k == 7 { ratio(sn.p.x, g.from.x, g.anchor.x) } else { 1.0 };
+                    let mut sy = if corner || g.k == 1 || g.k == 5 { ratio(sn.p.y, g.from.y, g.anchor.y) } else { 1.0 };
+                    if keep {
+                        let s = if corner { if sx.abs() >= sy.abs() { sx } else { sy } } else if g.k == 3 || g.k == 7 { sx } else { sy };
+                        sx = s;
+                        sy = s;
+                    }
+                    // 0倍にすると形が消えて戻せないので、ほんの少しは残す
+                    let fix = |v: f64| if v.abs() < 1e-3 { 1e-3f64.copysign(if v == 0.0 { 1.0 } else { v }) } else { v };
+                    let (sx, sy) = (fix(sx), fix(sy));
+                    let (anchor, orig) = (g.anchor, g.orig.clone());
+                    self.checkpoint();
+                    for (i, s0) in orig {
+                        if let Some(s) = self.doc.shapes.get_mut(i) {
+                            *s = s0;
+                            s.scale_about(anchor, sx, sy);
+                        }
                     }
                 }
             }
@@ -2259,7 +2342,7 @@ impl App {
                 painter.text(h + Vec2::new(16.0, 34.0), Align2::LEFT_TOP, "Shift 固定", FontId::proportional(12.0), Color32::from_rgb(29, 78, 216));
             }
             // 十字カーソル: 白の縁取りの上に濃い線を重ね、白でも図形の上でも見えるようにする
-            let cp = if self.start.is_some() || self.moving_from.is_some() || self.drag_handle.is_some() { self.to_screen(rect, sn.p) } else { h };
+            let cp = if self.start.is_some() || self.moving_from.is_some() || self.drag_handle.is_some() || self.group_drag.is_some() { self.to_screen(rect, sn.p) } else { h };
             let halo = Stroke::new(3.0, Color32::from_rgba_unmultiplied(255, 255, 255, 220));
             let ink = Stroke::new(1.0, Color32::from_rgb(15, 23, 42));
             let arm = 18.0;
@@ -2275,6 +2358,7 @@ impl App {
             self.moving_from = None;
             self.move_origin = None;
             self.drag_handle = None;
+            self.group_drag = None;
         }
 
         // 範囲選択: 囲んだ図形を選ぶ。Shiftで追加、Altで触れた図形も
